@@ -32,7 +32,7 @@ pub const SPEC: &str = "matara.spec";
 pub const IMAGE: &str = "matara.image";
 pub const IMAGE_ID: &str = "matara.image-id";
 
-pub struct Engine {
+pub struct DockerClient {
     docker: OnceCell<bollard::Docker>,
     /// Pulls under way or finished and not yet told, by image name.
     pulls: Arc<Mutex<HashMap<String, Pull>>>,
@@ -106,9 +106,9 @@ pub fn volume_labels(
     labels
 }
 
-impl Engine {
+impl DockerClient {
     pub fn new(name: &str, compose_project: Option<String>) -> Self {
-        Engine {
+        DockerClient {
             docker: OnceCell::new(),
             pulls: Arc::default(),
             compose_project,
@@ -158,7 +158,7 @@ impl Engine {
     }
 }
 
-impl Docker for Engine {
+impl Docker for DockerClient {
     async fn seen(&self) -> Result<FromDocker, String> {
         // Bollard checks for the local socket during initialization. Retry in the next pass if it is absent.
         let docker = self
@@ -249,7 +249,7 @@ impl Docker for Engine {
         let (docker, all, name) = (self.client().clone(), self.pulls.clone(), name.to_owned());
         tokio::spawn(async move {
             let mut opts = CreateImageOptionsBuilder::default().from_image(&name);
-            // The Engine API pulls all tags for a bare repository. Match `docker pull` instead.
+            // The Docker Engine API pulls all tags for a bare repository. Match `docker pull` instead.
             let repository = name.rsplit('/').next().unwrap_or(&name);
             if !repository.contains([':', '@']) {
                 opts = opts.tag("latest");
@@ -350,7 +350,7 @@ impl Docker for Engine {
             .create_container(Some(opts), body)
             .await
             .map_err(|e| format!("create {}: {e}", spec.name))?;
-        let tar = Engine::archive(token)?;
+        let tar = DockerClient::archive(token)?;
         let opts = UploadToContainerOptionsBuilder::default().path("/").build();
         self.client()
             .upload_to_container(&spec.name, Some(opts), bollard::body_full(tar.into()))
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn the_runner_token_archive_has_private_modes_and_runner_ownership() {
         let token = Secret::new("runner-secret");
-        let tar = Engine::archive(&token).unwrap();
+        let tar = DockerClient::archive(&token).unwrap();
         let mut archive = tar::Archive::new(tar.as_slice());
         let mut entries = archive.entries().unwrap();
         let folder = entries.next().unwrap().unwrap();

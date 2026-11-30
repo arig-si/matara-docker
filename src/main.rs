@@ -35,7 +35,7 @@ async fn main() {
         std::process::exit(1)
     };
     let matara = matara::Http::new(&config.matara_url).unwrap_or_else(|e| fail("http client", e));
-    let docker = docker::Engine::new(&config.instance, config.compose_project.clone());
+    let docker_client = docker::DockerClient::new(&config.instance, config.compose_project.clone());
     tracing::info!(
         matara = %config.matara_url,
         instance = %config.instance,
@@ -44,7 +44,7 @@ async fn main() {
         "matara-docker starting"
     );
     let poll = config.poll;
-    let mut s = supervisor::Supervisor::new(config, matara, docker, ports::SystemClock);
+    let mut s = supervisor::Supervisor::new(config, matara, docker_client, ports::SystemClock);
     let mut tick = tokio::time::interval(poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

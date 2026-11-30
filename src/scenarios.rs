@@ -672,7 +672,7 @@ async fn a_normal_run() {
     assert!(
         spec.env
             .iter()
-            .any(|(k, v)| k == "MATARUNNER_ENGINE_URL" && v == "https://matara.example.com")
+            .any(|(k, v)| k == "MATARUNNER_MATARA_URL" && v == "https://matara.example.com")
     );
     let mounts: Vec<&str> = spec.volumes.iter().map(|(_, p)| p.as_str()).collect();
     assert_eq!(mounts, ["/work", "/home/matarunner"]);

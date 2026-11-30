@@ -65,7 +65,7 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
     let generation = run.next_run().to_string();
     let listen = format!("0.0.0.0:{PORT}");
     let mut e = env(&[
-        ("MATARUNNER_ENGINE_URL", &c.matara_url),
+        ("MATARUNNER_MATARA_URL", &c.matara_url),
         ("MATARUNNER_RUN", &generation),
         ("MATARUNNER_RUNNER_TOKEN_FILE", RUNNER_TOKEN_PATH),
         ("MATARUNNER_STATION_ID", &run.supplying_station_id),
@@ -248,7 +248,7 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        assert_eq!(env["MATARUNNER_ENGINE_URL"], c.matara_url);
+        assert_eq!(env["MATARUNNER_MATARA_URL"], c.matara_url);
         assert_eq!(env["MATARUNNER_STATION_ID"], run.supplying_station_id);
         assert_eq!(env["MATARUNNER_WORK_ITEM_ID"], run.work_item_id);
         assert_eq!(env["MATARUNNER_RUN"], "5");

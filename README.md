@@ -1,19 +1,19 @@
 # matara-docker
 
 matara-docker runs Matara Work Items in Docker containers on one machine. It
-reads the engine's requested state, starts and stops runner containers, and
+reads Matara's requested state, starts and stops runner containers, and
 reports their observed state. Each runner reports its own session and heartbeat
-to the engine. The Matara concepts guide explains Floors, Stations, and Work
+to Matara. The Matara concepts guide explains Floors, Stations, and Work
 Items. [Matara concepts](https://github.com/arig-si/matara#concepts)
 
 ## Install and run
 
 For a new local stack, install the Matara CLI and run `matara docker up`. This
-starts the engine and matara-docker and configures their network and credentials.
+starts Matara and matara-docker and configures their network and credentials.
 [Matara CLI](https://github.com/arig-si/matara-cli)
 
-If you already run the engine, start matara-docker with access to the local
-Docker daemon and join it to the Docker network that can reach the engine. For a
+If you already run Matara, start matara-docker with access to the local
+Docker daemon and join it to the Docker network that can reach Matara. For a
 standalone installation, pull the release image.
 
 ```sh
@@ -23,12 +23,12 @@ docker pull ghcr.io/arig-si/matara-docker:0.1.0
 To build it locally, clone this repository and run
 `docker build -t ghcr.io/arig-si/matara-docker:0.1.0 .` from the checkout.
 
-Issue a runtime token with `bin/runtime-token OWNER_EMAIL FILE` in the engine's
+Issue a runtime token with `bin/runtime-token OWNER_EMAIL FILE` in Matara's
 release environment with database access. Keep a private copy of the token file
 on the Docker host.
-[Engine startup and token setup](https://github.com/arig-si/matara#run-the-engine-with-docker-compose)
+[Matara startup and token setup](https://github.com/arig-si/matara#run-matara-with-docker-compose)
 
-Set `MATARA_URL` to the address that containers use to reach the engine,
+Set `MATARA_URL` to the address that containers use to reach Matara,
 `MATARA_DOCKER_NETWORK` to the existing network name, and
 `MATARA_DOCKER_RUNNER_IMAGE` to the base runner image you want to use. Set
 `RUNTIME_TOKEN_PATH` to the absolute path of the token file on the Docker host.
@@ -70,7 +70,7 @@ Stopping matara-docker leaves its runners running.
 On each launch attempt, matara-docker reports the launch generation as running, mints a token for that
 item, and copies it into the new container at `/run/matara/token` before start. The file is owned by
 UID 1000 with mode 0400. The runner receives its path
-in `MATARUNNER_RUNNER_TOKEN_FILE`, along with `MATARUNNER_ENGINE_URL`, `MATARUNNER_RUN`,
+in `MATARUNNER_RUNNER_TOKEN_FILE`, along with `MATARUNNER_MATARA_URL`, `MATARUNNER_RUN`,
 `MATARUNNER_STATION_ID` and `MATARUNNER_WORK_ITEM_ID`.
 
 ## Docker resources
