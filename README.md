@@ -21,11 +21,11 @@ Docker daemon and join it to the Docker network that can reach Matara. For a
 standalone installation, pull the release image.
 
 ```sh
-docker pull ghcr.io/arig-si/matara-docker:0.1.0
+docker pull ghcr.io/arig-si/matara-docker:0.2.0
 ```
 
 To build it locally, clone this repository and run
-`docker build -t ghcr.io/arig-si/matara-docker:0.1.0 .` from the checkout.
+`docker build -t ghcr.io/arig-si/matara-docker:0.2.0 .` from the checkout.
 
 Issue a runtime token with `bin/runtime-token OWNER_EMAIL FILE` in Matara's
 release environment with database access. Keep a private copy of the token file
@@ -47,7 +47,7 @@ docker run -d --name matara-docker --network "${MATARA_DOCKER_NETWORK:?}" \
   -e MATARA_DOCKER_INSTANCE=local \
   -e MATARA_DOCKER_NETWORK="${MATARA_DOCKER_NETWORK:?}" \
   -e MATARA_DOCKER_RUNNER_IMAGE="${MATARA_DOCKER_RUNNER_IMAGE:?}" \
-  ghcr.io/arig-si/matara-docker:0.1.0
+  ghcr.io/arig-si/matara-docker:0.2.0
 ```
 
 To use a Station-specific image, supply your own image in the Floor Revision's
