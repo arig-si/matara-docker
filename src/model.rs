@@ -27,7 +27,6 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Floor {
     pub id: String,
-    pub name: String,
 }
 
 /// One line of `GET /floors/{id}/runs`: a Work Item that should have a runner, or whose runner is not yet
@@ -35,11 +34,22 @@ pub struct Floor {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Run {
     pub work_item_id: String,
-    pub floor_revision_id: String,
     pub supplying_station_id: String,
     pub station_name: String,
     pub wanted: Wanted,
     pub actual: Option<Actual>,
+    pub image: Option<String>,
+}
+
+impl Run {
+    pub fn last_run(&self) -> i64 {
+        self.actual.as_ref().map_or(0, |actual| actual.run)
+    }
+
+    /// The launch generation is one past the last, and at least the lowest run Matara wants.
+    pub fn next_run(&self) -> i64 {
+        (self.last_run() + 1).max(self.wanted.run)
+    }
 }
 
 /// What Matara wants of the item's runner: `running`, `idle` or `stopped`.
@@ -66,7 +76,7 @@ pub struct Actual {
     pub run: i64,
 }
 
-/// A report of `actual` (`PUT /work_items/{id}/actual`). `crashes` and `run` are left as Matara has them when absent.
+/// A report of `actual` (`PUT /items/{id}/actual`). `crashes` and `run` are left as Matara has them when absent.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     pub value: String,
@@ -111,21 +121,10 @@ impl Report {
             ..Report::of("crashed")
         }
     }
-}
 
-/// What a container of matara-docker is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    FloorServices,
-    Runner,
-}
-
-impl Role {
-    pub fn label(self) -> &'static str {
-        match self {
-            Role::FloorServices => "floor-services",
-            Role::Runner => "runner",
-        }
+    pub fn start_failed(error: &str, crashes: i64) -> Self {
+        let reason = format!("the runner container could not be started: {error}");
+        Self::crashed(reason.chars().take(2000).collect(), crashes)
     }
 }
 
@@ -149,12 +148,9 @@ pub enum State {
 #[derive(Debug, Clone)]
 pub struct Container {
     pub name: String,
-    /// `None` when the labels do not say: a stray.
-    pub role: Option<Role>,
+    pub is_runner: bool,
     pub floor: String,
     pub item: Option<String>,
-    /// The hash of the spec it was started with.
-    pub spec: String,
     pub state: State,
 }
 
@@ -163,8 +159,10 @@ pub struct Container {
 pub enum Image {
     /// Present, with its id.
     Present(String),
-    /// Not present, and a pull did not bring it: why.
+    /// Unavailable, without a failed pull to report.
     Missing(String),
+    /// Missing after a pull failed: why.
+    PullFailed(String),
 }
 
 /// A volume matara-docker made.
@@ -175,15 +173,6 @@ pub struct Volume {
     pub item: Option<String>,
 }
 
-/// A file put into a container before it starts.
-#[derive(Debug, Clone)]
-pub struct File {
-    pub path: String,
-    pub content: Secret,
-    pub uid: u64,
-    pub mode: u32,
-}
-
 /// Everything a container is started with. Its `hash` goes on the container as a label.
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -191,11 +180,8 @@ pub struct Spec {
     pub name: String,
     /// The compose service it is listed under, when a compose project is configured.
     pub service: String,
-    /// More names on the network.
-    pub aliases: Vec<String>,
-    pub role: Role,
     pub floor: String,
-    pub item: Option<String>,
+    pub item: String,
     pub image: String,
     /// The id of the local image it is started from; empty until Docker has said.
     pub image_id: String,
@@ -203,16 +189,13 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     /// Named volumes: (volume, path in the container).
     pub volumes: Vec<(String, String)>,
-    pub files: Vec<File>,
     pub network: String,
     pub memory_bytes: i64,
     pub nano_cpus: i64,
-    /// Docker restarts it when it fails (floor-services); never for a runner.
-    pub restart_on_failure: bool,
 }
 
 impl Spec {
-    /// A short hash of everything the container is started with, secrets included (hashed, never shown).
+    /// A short hash of the container spec.
     pub fn hash(&self) -> String {
         let mut h = Sha256::new();
         let mut put = |s: &str| {
@@ -221,12 +204,9 @@ impl Spec {
         };
         put(&self.name);
         put(&self.service);
-        for a in &self.aliases {
-            put(a);
-        }
-        put(self.role.label());
+        put("runner");
         put(&self.floor);
-        put(self.item.as_deref().unwrap_or(""));
+        put(&self.item);
         put(&self.image);
         put(&self.image_id);
         put(self.user.as_deref().unwrap_or(""));
@@ -238,16 +218,9 @@ impl Spec {
             put(v);
             put(p);
         }
-        for f in &self.files {
-            put(&f.path);
-            put(f.content.expose());
-            put(&f.uid.to_string());
-            put(&f.mode.to_string());
-        }
         put(&self.network);
         put(&self.memory_bytes.to_string());
         put(&self.nano_cpus.to_string());
-        put(&self.restart_on_failure.to_string());
         h.finalize()
             .iter()
             .take(8)

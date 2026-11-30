@@ -1,30 +1,17 @@
 //! Scenarios: the whole pass against a fake Matara, a fake Docker and a fake clock.
-//!
-//! The fake Matara keeps Matara's rules that matter here: who may call what (admin for setup, the `runs` token
-//! for runs and reports, granted per Floor), `run` and `crashes` as reported, the hold after 3 crashes, and the
-//! runs list leaving out items stopped and reported stopped. The fakes record violations (a call with the wrong
-//! identity, a start of an item not wanted running, a Matara credential handed to a runner); every pass checks
-//! there are none.
-//!
-//! Matara's judging of a silent runner is not faked: a scenario raises `wanted.run` (and holds the item) as Matara
-//! would, and checks what matara-docker does about it.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::config::Config;
 use crate::decide::FromDocker;
-use crate::model::{
-    Actual, Container, Floor, Report, Role, Run, Secret, Spec, State, Volume, Wanted,
-};
-use crate::ports::{Account, Clock, Docker, Error, Matara, Minted, Pull, Store, TokenInfo};
+use crate::model::{Actual, Container, Floor, Report, Run, Secret, Spec, State, Volume, Wanted};
+use crate::ports::{Clock, Docker, Error, Matara, Pull};
 use crate::supervisor::Supervisor;
 
-const ADMIN: &str = "admin-secret";
+const RUNTIME_TOKEN: &str = "runtime-secret";
 const MIN: i64 = 60;
 
 // ---- Clock
@@ -39,14 +26,6 @@ impl Clock for FakeClock {
 }
 
 // ---- Matara
-
-struct Tok {
-    id: String,
-    account: String,
-    secret: String,
-    scopes: Vec<String>,
-    revoked: bool,
-}
 
 struct It {
     floor: String,
@@ -63,19 +42,13 @@ struct It {
 #[derive(Default)]
 struct M {
     floors: Vec<String>,
-    /// Floor names; `Floor <id>` when not set.
-    floor_names: BTreeMap<String, String>,
-    accounts: Vec<(String, String)>,
-    grants: BTreeMap<(String, String), String>,
-    tokens: Vec<Tok>,
     items: BTreeMap<String, It>,
-    runtime: BTreeMap<String, Value>,
+    images: BTreeMap<String, String>,
     reports: Vec<(String, Report)>,
     violations: Vec<String>,
-    /// Floors listed with the admin token: only before the first grant.
-    admin_floor_lists: usize,
-    /// Revisions that cannot be read.
-    unreadable: BTreeSet<String>,
+    floor_reads: usize,
+    runs_reads: usize,
+    minted: BTreeMap<String, String>,
     /// Floors whose runs list fails.
     runs_fail: BTreeSet<String>,
     /// Station names by item; `Build` when not set.
@@ -83,44 +56,16 @@ struct M {
     /// An item cancelled between the two reads of the next pass (`fire_race`).
     race: Option<String>,
     down: bool,
-    next: u32,
 }
 
 impl M {
-    fn id(&mut self, p: &str) -> String {
-        self.next += 1;
-        format!("{p}{}", self.next)
-    }
-    fn tok(&self, t: &Secret) -> Option<&Tok> {
-        self.tokens
-            .iter()
-            .find(|k| k.secret == t.expose() && !k.revoked)
-    }
-    fn admin(&mut self, t: &Secret, what: &str) -> Result<(), Error> {
-        if t.expose() == ADMIN {
+    fn authorize(&mut self, token: &Secret) -> Result<(), Error> {
+        if token.expose() == RUNTIME_TOKEN {
             return Ok(());
         }
         self.violations
-            .push(format!("{what} without the admin token"));
-        Err(Error::Other("403".into()))
-    }
-    /// The `runs` token of an account granted `floor` to run it.
-    fn runs(&mut self, t: &Secret, floor: &str, what: &str) -> Result<(), Error> {
-        let Some(k) = self.tok(t) else {
-            return Err(Error::Unauthorized);
-        };
-        let ok = k.scopes.iter().any(|s| s == "runs:report")
-            && self
-                .grants
-                .get(&(k.account.clone(), floor.to_owned()))
-                .map(String::as_str)
-                == Some("runs");
-        if ok {
-            return Ok(());
-        }
-        self.violations
-            .push(format!("{what} without a runs grant and token"));
-        Err(Error::Other("403".into()))
+            .push("request with the wrong runtime credential".into());
+        Err(Error::Unauthorized)
     }
 }
 
@@ -133,10 +78,11 @@ impl FakeMatara {
     }
     fn list_runs(&self, t: &Secret, floor: &str) -> Result<Vec<Run>, Error> {
         let mut m = self.0.lock().unwrap();
+        m.authorize(t)?;
+        m.runs_reads += 1;
         if m.runs_fail.contains(floor) {
             return Err(Error::Other("500".into()));
         }
-        m.runs(t, floor, "read the runs list")?;
         Ok(m.items
             .iter()
             .filter(|(_, i)| i.floor == floor)
@@ -145,7 +91,7 @@ impl FakeMatara {
             })
             .map(|(id, i)| Run {
                 work_item_id: id.clone(),
-                floor_revision_id: i.revision.clone(),
+                image: m.images.get(&i.revision).cloned(),
                 supplying_station_id: "station-1".into(),
                 station_name: m
                     .stations
@@ -166,141 +112,41 @@ impl FakeMatara {
 impl Matara for FakeMatara {
     async fn floors(&self, t: &Secret) -> Result<Vec<Floor>, Error> {
         let mut m = self.0.lock().unwrap();
+        m.authorize(t)?;
+        m.floor_reads += 1;
         if m.down {
             return Err(Error::Other("connection refused".into()));
         }
-        if t.expose() == ADMIN {
-            m.admin_floor_lists += 1;
-        } else if m.tok(t).is_none() {
-            return Err(Error::Unauthorized);
-        }
-        Ok(m.floors
-            .iter()
-            .map(|id| Floor {
-                id: id.clone(),
-                name: m
-                    .floor_names
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Floor {id}")),
-            })
-            .collect())
+        Ok(m.floors.iter().cloned().map(|id| Floor { id }).collect())
     }
-    async fn accounts(&self, t: &Secret) -> Result<Vec<Account>, Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "list accounts")?;
-        Ok(m.accounts
-            .iter()
-            .map(|(id, name)| Account {
-                id: id.clone(),
-                name: name.clone(),
-                role: Some("viewer".into()),
-                status: "active".into(),
-            })
-            .collect())
-    }
-    async fn create_account(&self, t: &Secret, name: &str) -> Result<Account, Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "create an account")?;
-        let id = m.id("sa");
-        m.accounts.push((id.clone(), name.into()));
-        Ok(Account {
-            id,
-            name: name.into(),
-            role: Some("viewer".into()),
-            status: "active".into(),
-        })
-    }
-    async fn grant(&self, t: &Secret, a: &str, f: &str) -> Result<String, Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "read a grant")?;
-        m.grants
-            .get(&(a.into(), f.into()))
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-    async fn put_grant(&self, t: &Secret, a: &str, f: &str, p: &str) -> Result<(), Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "grant")?;
-        m.grants.insert((a.into(), f.into()), p.into());
-        Ok(())
-    }
-    async fn tokens(&self, t: &Secret, a: &str) -> Result<Vec<TokenInfo>, Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "list tokens")?;
-        Ok(m.tokens
-            .iter()
-            .filter(|k| k.account == a)
-            .map(|k| TokenInfo {
-                id: k.id.clone(),
-                revoked_at: k.revoked.then(|| "2026-01-01T00:00:00Z".into()),
-            })
-            .collect())
-    }
-    async fn create_token(
-        &self,
-        t: &Secret,
-        a: &str,
-        _: &str,
-        scopes: &[&str],
-    ) -> Result<Minted, Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "create a token")?;
-        // Matara's ceiling: `runs:report` and `stations:serve` only after a grant of that purpose.
-        for (scope, purpose) in [("runs:report", "runs"), ("stations:serve", "serves")] {
-            if scopes.contains(&scope)
-                && !m
-                    .grants
-                    .iter()
-                    .any(|((acc, _), p)| acc == a && p == purpose)
-            {
-                m.violations
-                    .push(format!("{scope} asked before a {purpose} grant"));
-                return Err(Error::Other("422".into()));
-            }
-        }
-        let id = m.id("tok");
-        let secret = format!("secret-{id}");
-        m.tokens.push(Tok {
-            id: id.clone(),
-            account: a.into(),
-            secret: secret.clone(),
-            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-            revoked: false,
-        });
-        Ok(Minted {
-            id,
-            secret: Secret::new(secret),
-        })
-    }
-    async fn revoke_token(&self, t: &Secret, id: &str) -> Result<(), Error> {
-        let mut m = self.0.lock().unwrap();
-        m.admin(t, "revoke a token")?;
-        for k in m.tokens.iter_mut().filter(|k| k.id == id) {
-            k.revoked = true;
-        }
-        Ok(())
-    }
+
     async fn runs(&self, t: &Secret, floor: &str) -> Result<Vec<Run>, Error> {
         let runs = self.list_runs(t, floor);
         fire_race(&self.0, &self.2);
         runs
     }
-    async fn runtime(&self, t: &Secret, rev: &str) -> Result<Value, Error> {
-        let m = self.0.lock().unwrap();
-        if m.tok(t).is_none() {
-            return Err(Error::Unauthorized);
+    async fn runner_token(&self, t: &Secret, item: &str) -> Result<Secret, Error> {
+        let mut m = self.0.lock().unwrap();
+        m.authorize(t)?;
+        if !m.items.contains_key(item) {
+            return Err(Error::NotFound);
         }
-        if m.unreadable.contains(rev) {
-            return Err(Error::Other("503".into()));
-        }
-        m.runtime.get(rev).cloned().ok_or(Error::NotFound)
+        let secret = format!("runner-secret-{}", m.minted.len());
+        m.minted.insert(secret.clone(), item.into());
+        Ok(Secret::new(secret))
     }
+
     async fn report(&self, t: &Secret, item: &str, r: &Report) -> Result<(), Error> {
         let now = self.now();
         let mut m = self.0.lock().unwrap();
-        let floor = m.items.get(item).ok_or(Error::NotFound)?.floor.clone();
-        m.runs(t, &floor, "report actual")?;
+        m.authorize(t)?;
+        let prior = m.items.get(item).ok_or(Error::NotFound)?.actual.as_ref();
+        if prior
+            .zip(r.run)
+            .is_some_and(|(actual, run)| run < actual.run)
+        {
+            return Err(Error::Other("stale run".into()));
+        }
         m.reports.push((item.into(), r.clone()));
         let i = m.items.get_mut(item).unwrap();
         let old = i.actual.clone();
@@ -363,7 +209,6 @@ struct D {
     /// Every start fails with this.
     start_fails: Option<String>,
     removes: Vec<String>,
-    unpauses: Vec<String>,
 }
 
 /// One install's view of the shared Docker: `.2` is its instance.
@@ -383,10 +228,9 @@ impl FakeDocker {
                 .filter(|(_, (i, _, _))| *i == self.2)
                 .map(|(name, (_, s, st))| Container {
                     name: name.clone(),
-                    role: Some(s.role),
+                    is_runner: true,
                     floor: s.floor.clone(),
-                    item: s.item.clone(),
-                    spec: s.hash(),
+                    item: Some(s.item.clone()),
                     state: st.clone(),
                 })
                 .collect(),
@@ -441,7 +285,7 @@ impl Docker for FakeDocker {
         self.0.lock().unwrap().kept_logs.push(name.into());
         Ok(format!("the last lines of {name}"))
     }
-    async fn start(&self, spec: &Spec) -> Result<(), String> {
+    async fn start(&self, spec: &Spec, token: &Secret) -> Result<(), String> {
         let mut d = self.0.lock().unwrap();
         let mut m = self.1.lock().unwrap();
         if let Some(e) = &d.start_fails {
@@ -456,42 +300,41 @@ impl Docker for FakeDocker {
                 spec.name
             ));
         }
-        let secrets: Vec<String> = m
-            .tokens
-            .iter()
-            .map(|t| t.secret.clone())
-            .chain([ADMIN.to_owned()])
-            .collect();
-        let carried: Vec<&str> = spec
-            .env
-            .iter()
-            .map(|(_, v)| v.as_str())
-            .chain(spec.files.iter().map(|f| f.content.expose()))
-            .collect();
-        match spec.role {
-            Role::Runner => {
-                if carried.iter().any(|v| secrets.iter().any(|s| s == v)) {
-                    m.violations
-                        .push(format!("{} was given a Matara credential", spec.name));
-                }
-                let id = spec.item.clone().unwrap();
-                let i = &m.items[&id];
-                if i.wanted != "running" || i.reason.is_some() {
-                    let v = format!("{id} started while wanted {} {:?}", i.wanted, i.reason);
-                    m.violations.push(v);
-                }
-            }
-            Role::FloorServices => {
-                if carried.contains(&ADMIN) {
-                    m.violations
-                        .push("floor-services was given the admin token".into());
-                }
-            }
+        let id = &spec.item;
+        let item = &m.items[id];
+        let env = |key: &str| {
+            spec.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        let run = item
+            .actual
+            .as_ref()
+            .filter(|actual| actual.value == "running")
+            .map(|actual| actual.run.to_string());
+        if item.wanted != "running" || item.reason.is_some() {
+            m.violations
+                .push(format!("{id} started while not wanted running"));
+        }
+        if env("MATARUNNER_RUN") != run.as_deref() || run.is_none() {
+            m.violations.push(format!(
+                "{id} started without its running generation reported"
+            ));
+        }
+        if m.minted.get(token.expose()) != Some(id)
+            || spec
+                .env
+                .iter()
+                .any(|(_, value)| value == RUNTIME_TOKEN || m.minted.contains_key(value))
+        {
+            m.violations
+                .push(format!("{id} has incorrect runner credentials"));
         }
         for (v, _) in &spec.volumes {
             d.volumes.insert(
                 v.clone(),
-                (self.2.clone(), spec.floor.clone(), spec.item.clone()),
+                (self.2.clone(), spec.floor.clone(), Some(spec.item.clone())),
             );
         }
         d.containers.insert(
@@ -499,13 +342,6 @@ impl Docker for FakeDocker {
             (self.2.clone(), spec.clone(), State::Running),
         );
         d.starts.push(spec.name.clone());
-        Ok(())
-    }
-    async fn unpause(&self, name: &str) -> Result<(), String> {
-        let mut d = self.0.lock().unwrap();
-        let (_, _, st) = d.containers.get_mut(name).ok_or("no such container")?;
-        *st = State::Running;
-        d.unpauses.push(name.into());
         Ok(())
     }
     async fn remove_container(&self, name: &str) -> Result<(), String> {
@@ -561,49 +397,27 @@ fn fire_race(m: &Arc<Mutex<M>>, d: &Arc<Mutex<D>>) {
     }
 }
 
-// ---- Store
-
-#[derive(Clone, Default)]
-struct FakeStore(Arc<Mutex<BTreeMap<String, Minted>>>);
-
-impl Store for FakeStore {
-    fn get(&self, key: &str) -> Option<Minted> {
-        self.0.lock().unwrap().get(key).cloned()
-    }
-    fn put(&self, key: &str, t: &Minted) -> Result<(), String> {
-        self.0.lock().unwrap().insert(key.into(), t.clone());
-        Ok(())
-    }
-    fn forget(&self, key: &str) {
-        self.0.lock().unwrap().remove(key);
-    }
-}
-
 // ---- The world
 
 fn config(instance: &str) -> Config {
     Config {
-        matara_url: "http://matara:8080".into(),
-        admin_token: Secret::new(ADMIN),
+        matara_url: "https://matara.example.com".into(),
+        runtime_token: Secret::new(RUNTIME_TOKEN),
         instance: instance.into(),
         compose_project: None,
         network: "matara".into(),
         runner_image: "matarunner".into(),
-        floor_services_image: "floor-services".into(),
-        state_dir: "/unused".into(),
         poll: std::time::Duration::from_secs(5),
-        walgit: Some(("http://walgit:8080".into(), Secret::new("walgit-secret"))),
         model_proxy: None,
     }
 }
 
-type Sup = Supervisor<FakeMatara, FakeDocker, FakeClock, FakeStore>;
+type Sup = Supervisor<FakeMatara, FakeDocker, FakeClock>;
 
 struct World {
     m: Arc<Mutex<M>>,
     d: Arc<Mutex<D>>,
     clock: FakeClock,
-    store: FakeStore,
     sup: Sup,
 }
 
@@ -617,44 +431,26 @@ impl World {
         {
             let mut m = m.lock().unwrap();
             m.floors.push("f1".into());
-            m.floor_names
-                .insert("f1".into(), "Product Development".into());
-            m.runtime.insert("r1".into(), json!({}));
             let mut d = d.lock().unwrap();
             d.images
                 .insert("matarunner".into(), "sha256:runner1".into());
-            d.images
-                .insert("floor-services".into(), "sha256:fs1".into());
         }
-        let store = FakeStore::default();
-        let sup = World::supervisor(&m, &d, &clock, &store);
-        World {
-            m,
-            d,
-            clock,
-            store,
-            sup,
-        }
+        let sup = World::supervisor(&m, &d, &clock);
+        World { m, d, clock, sup }
     }
 
-    fn supervisor(
-        m: &Arc<Mutex<M>>,
-        d: &Arc<Mutex<D>>,
-        clock: &FakeClock,
-        store: &FakeStore,
-    ) -> Sup {
+    fn supervisor(m: &Arc<Mutex<M>>, d: &Arc<Mutex<D>>, clock: &FakeClock) -> Sup {
         Supervisor::new(
             config("md"),
             FakeMatara(m.clone(), clock.clone(), d.clone()),
             FakeDocker(d.clone(), m.clone(), "md".into()),
             clock.clone(),
-            store.clone(),
         )
     }
 
-    /// matara-docker stops and starts again: everything in memory is lost; Docker, Matara and the store stay.
+    /// matara-docker stops and starts again: everything in memory is lost; Docker and Matara stay.
     fn restart(&mut self) {
-        self.sup = World::supervisor(&self.m, &self.d, &self.clock, &self.store);
+        self.sup = World::supervisor(&self.m, &self.d, &self.clock);
     }
 
     async fn pass(&mut self) {
@@ -690,7 +486,6 @@ impl World {
         if !m.floors.iter().any(|f| f == floor) {
             m.floors.push(floor.into());
         }
-        m.runtime.entry(revision.into()).or_insert(json!({}));
         m.items.insert(
             id.into(),
             It {
@@ -703,16 +498,6 @@ impl World {
                 crash_base: 0,
             },
         );
-    }
-
-    fn fs_state(&self, floor: &str, st: State) {
-        let mut d = self.d.lock().unwrap();
-        let (_, _, state) = d
-            .containers
-            .values_mut()
-            .find(|(_, s, _)| s.role == Role::FloorServices && s.floor == floor)
-            .unwrap();
-        *state = st;
     }
 
     fn want(&self, id: &str, wanted: &str) {
@@ -847,49 +632,9 @@ impl World {
             .map(|(id, _)| id.clone())
             .collect()
     }
-
-    fn active_tokens(&self) -> usize {
-        self.m
-            .lock()
-            .unwrap()
-            .tokens
-            .iter()
-            .filter(|t| !t.revoked)
-            .count()
-    }
 }
 
-// ---- Floors and identities
-
-#[tokio::test]
-async fn a_floor_is_set_up_with_its_own_identities_and_its_floor_services() {
-    let mut w = World::new();
-    w.pass().await;
-    {
-        let m = w.m.lock().unwrap();
-        let names: Vec<&str> = m.accounts.iter().map(|(_, n)| n.as_str()).collect();
-        assert_eq!(names, ["md runs", "md floor-services f1"]);
-        let purposes: Vec<&str> = m.grants.values().map(String::as_str).collect();
-        assert_eq!(purposes, ["runs", "serves"]);
-        let scopes: Vec<String> = m.tokens.iter().map(|t| t.scopes.join(",")).collect();
-        assert_eq!(scopes, ["read,runs:report", "read,stations:serve"]);
-    }
-    let d = w.d.lock().unwrap();
-    let (_, spec, state) = &d.containers["md-fs-product-development-f1"];
-    assert_eq!(*state, State::Running);
-    assert_eq!(spec.image_id, "sha256:fs1");
-    let fs_token = &w.m.lock().unwrap().tokens[1].secret;
-    assert!(
-        spec.files
-            .iter()
-            .any(|f| f.content.expose() == fs_token && f.mode == 0o400)
-    );
-    assert!(
-        spec.env
-            .iter()
-            .any(|(k, v)| k == "MATARA_FLOOR_ID" && v == "f1")
-    );
-}
+// ---- Runners
 
 #[tokio::test]
 async fn restarts_adopt_what_runs_and_mint_nothing_new() {
@@ -906,53 +651,10 @@ async fn restarts_adopt_what_runs_and_mint_nothing_new() {
         1,
         "the runner is adopted, not started again"
     );
-    assert_eq!(
-        w.starts("md-fs-product-development-f1"),
-        1,
-        "floor-services is adopted"
-    );
     let m = w.m.lock().unwrap();
-    assert_eq!(m.accounts.len(), 2);
-    assert_eq!(m.tokens.len(), 2, "no token minted on a restart");
+    assert_eq!(m.minted.len(), 1, "no token minted on a restart");
     assert_eq!(m.reports.len(), 1, "only the start was news");
 }
-
-#[tokio::test]
-async fn a_lost_token_file_mints_one_token_revokes_the_old_and_replaces_floor_services() {
-    let mut w = World::new();
-    w.pass().await;
-    w.store.0.lock().unwrap().clear();
-    w.restart();
-    w.pass().await;
-    assert_eq!(w.active_tokens(), 2, "old tokens revoked, one new of each");
-    assert_eq!(w.m.lock().unwrap().tokens.len(), 4);
-    assert_eq!(
-        w.starts("md-fs-product-development-f1"),
-        2,
-        "floor-services now runs on its new token"
-    );
-    w.passes(2).await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 2);
-}
-
-#[tokio::test]
-async fn a_revoked_runs_token_is_replaced() {
-    let mut w = World::new();
-    w.pass().await;
-    for t in w.m.lock().unwrap().tokens.iter_mut() {
-        if t.scopes.contains(&"runs:report".to_owned()) {
-            t.revoked = true;
-        }
-    }
-    w.add("a", "running");
-    w.pass().await;
-    assert!(!w.running("a"), "the runs list was refused this pass");
-    w.passes(1).await;
-    assert!(w.running("a"));
-    assert_eq!(w.active_tokens(), 2);
-}
-
-// ---- Runners
 
 /// Start, idle, stopped: the runner is started on its own volumes, left running while idle, removed with its
 /// volumes once Matara wants it stopped, and the item leaves the runs list.
@@ -970,7 +672,7 @@ async fn a_normal_run() {
     assert!(
         spec.env
             .iter()
-            .any(|(k, v)| k == "MATARUNNER_FLOOR_SERVICES_URL" && v == "http://md-fs-f1:8080")
+            .any(|(k, v)| k == "MATARUNNER_ENGINE_URL" && v == "https://matara.example.com")
     );
     let mounts: Vec<&str> = spec.volumes.iter().map(|(_, p)| p.as_str()).collect();
     assert_eq!(mounts, ["/work", "/home/matarunner"]);
@@ -1084,8 +786,10 @@ async fn one_crash_counts_once_when_restarted_between_report_and_remove() {
     let report = Report::crashed("the runner container exited with code 1".into(), 1);
     {
         let sup = &w.sup;
-        let t = w.store.get("runs").unwrap().secret;
-        sup.matara.report(&t, "a", &report).await.unwrap();
+        sup.matara
+            .report(&sup.config.runtime_token, "a", &report)
+            .await
+            .unwrap();
     }
     w.restart();
     w.pass().await;
@@ -1190,12 +894,6 @@ async fn nothing_is_touched_while_matara_cannot_be_read() {
     w.exit("a", 1);
     w.passes(5).await;
     assert!(matches!(w.runner("a"), Some(State::Exited { .. })));
-    assert!(
-        w.d.lock()
-            .unwrap()
-            .containers
-            .contains_key("md-fs-product-development-f1")
-    );
     w.m.lock().unwrap().down = false;
     w.pass().await;
     assert_eq!(w.crashes("a"), 1);
@@ -1208,8 +906,8 @@ async fn the_revision_names_the_runner_image() {
     let mut w = World::new();
     w.m.lock()
         .unwrap()
-        .runtime
-        .insert("r1".into(), json!({"docker": {"image": "my-runner:dev"}}));
+        .images
+        .insert("r1".into(), "my-runner:dev".into());
     w.d.lock()
         .unwrap()
         .images
@@ -1233,15 +931,14 @@ async fn a_local_image_is_used_and_never_pulled() {
     assert!(w.d.lock().unwrap().pulls.is_empty());
 }
 
-/// A missing image is pulled once; when that fails the item waits for `image` (not a crash) and the pull is tried
-/// again a minute later. Once the image is built locally the item starts.
+/// Wait while pulling. Each failed pull is reported as a start failure, and a local image allows recovery.
 #[tokio::test]
-async fn a_missing_image_is_a_wait_for_the_image_not_a_crash() {
+async fn a_missing_image_waits_and_a_failed_pull_is_a_start_failure() {
     let mut w = World::new();
     w.m.lock()
         .unwrap()
-        .runtime
-        .insert("r1".into(), json!({"docker": {"image": "my-runner:dev"}}));
+        .images
+        .insert("r1".into(), "my-runner:dev".into());
     w.add("a", "running");
     w.pass().await;
     let a = w.actual("a").unwrap();
@@ -1260,12 +957,18 @@ async fn a_missing_image_is_a_wait_for_the_image_not_a_crash() {
     w.jump(5);
     w.pass().await;
     let a = w.actual("a").unwrap();
-    assert!(
-        a.reason
-            .unwrap()
-            .contains("my-runner:dev is not in the local Docker daemon")
+    assert_eq!(
+        (a.value.as_str(), a.waiting_for, a.crashes),
+        ("crashed", None, 1)
     );
-    assert_eq!((a.crashes, w.runner("a")), (0, None));
+    assert_eq!(
+        a.reason.as_deref(),
+        Some(
+            "the runner container could not be started: could not pull image my-runner:dev: pull access denied, repository does not exist"
+        )
+    );
+    assert_eq!(w.runner("a"), None);
+    assert!(w.m.lock().unwrap().minted.is_empty());
     w.run_for(50).await;
     assert_eq!(
         w.d.lock().unwrap().pulls.len(),
@@ -1275,15 +978,20 @@ async fn a_missing_image_is_a_wait_for_the_image_not_a_crash() {
     assert_eq!(
         w.reports("a").len(),
         2,
-        "pulling, then why it failed; once each"
+        "waiting and then one start failure for the same pull"
     );
     w.run_for(10).await;
     assert_eq!(w.d.lock().unwrap().pulls.len(), 2);
+    assert_eq!(w.actual("a").unwrap().value, "waiting");
+    w.run_for(5).await;
+    assert_eq!(w.crashes("a"), 2);
     w.d.lock()
         .unwrap()
         .images
         .insert("my-runner:dev".into(), "sha256:built".into());
     w.pass().await;
+    assert!(!w.running("a"), "the second failure still backs off");
+    w.run_for(20).await;
     assert!(w.running("a"));
     assert_eq!(w.runner_spec("a").image_id, "sha256:built");
 }
@@ -1305,22 +1013,18 @@ async fn a_missing_image_that_a_pull_brings_is_used() {
     assert_eq!(w.runner_spec("a").image_id, "sha256:pulled");
 }
 
-/// A rebuilt floor-services image replaces floor-services; a rebuilt runner image does not stop a running runner,
-/// the next start uses it.
+/// A rebuilt runner image takes effect on the next start.
 #[tokio::test]
-async fn a_rebuilt_image_replaces_floor_services_and_waits_for_the_next_runner_start() {
+async fn a_rebuilt_image_is_used_on_the_next_runner_start() {
     let mut w = World::new();
     w.add("a", "running");
     w.pass().await;
     {
         let mut d = w.d.lock().unwrap();
         d.images
-            .insert("floor-services".into(), "sha256:fs2".into());
-        d.images
             .insert("matarunner".into(), "sha256:runner2".into());
     }
     w.pass().await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 2);
     assert_eq!(w.runner_spec("a").image_id, "sha256:runner1");
     w.exit("a", 1);
     w.pass().await;
@@ -1328,7 +1032,7 @@ async fn a_rebuilt_image_replaces_floor_services_and_waits_for_the_next_runner_s
     assert_eq!(w.runner_spec("a").image_id, "sha256:runner2");
 }
 
-// ---- Failures the review asked for
+// ---- Failure handling
 
 /// A start that fails is reported `crashed` with the error, so it backs off and Matara never shows `running` with
 /// nothing running; `run` does not climb every pass.
@@ -1357,13 +1061,22 @@ async fn a_failed_start_is_a_crash_that_backs_off() {
 }
 
 #[tokio::test]
-async fn nothing_is_done_while_docker_cannot_be_read() {
+async fn only_matara_reads_are_done_while_docker_cannot_be_read() {
     let mut w = World::new();
     w.add("a", "running");
     w.pass().await;
     w.want("a", "stopped");
     w.d.lock().unwrap().down = true;
+    w.add("b", "running");
     w.passes(3).await;
+    {
+        let m = w.m.lock().unwrap();
+        assert_eq!((m.floor_reads, m.runs_reads), (4, 4));
+        assert_eq!((m.reports.len(), m.minted.len()), (1, 1));
+    }
+    assert!(w.running("a"));
+    assert!(w.removed("b"));
+    assert!(w.d.lock().unwrap().pulls.is_empty());
     assert_eq!(
         w.value("a"),
         "running",
@@ -1393,44 +1106,6 @@ async fn a_floor_whose_runs_list_fails_keeps_its_runners_and_the_others_go_on() 
 }
 
 #[tokio::test]
-async fn an_unreadable_revision_starts_nothing_and_stops_nothing() {
-    let mut w = World::new();
-    w.add("a", "running");
-    w.pass().await;
-    w.m.lock().unwrap().unreadable.insert("r1".into());
-    w.add("b", "running");
-    w.add_to("c", "running", "f1", "r2");
-    w.passes(3).await;
-    assert!(w.running("a"), "a running runner is not touched");
-    assert_eq!((w.runner("b"), w.actual("b").is_none()), (None, true));
-    assert!(w.running("c"));
-}
-
-/// Docker restarts a failing floor-services itself (on-failure, with its backoff), keeping its logs; matara-docker
-/// does not remove and start it again every pass. Once it stops for good its logs are kept and it is replaced.
-#[tokio::test]
-async fn a_crash_looping_floor_services_is_left_to_docker_s_backoff() {
-    let mut w = World::new();
-    w.pass().await;
-    w.fs_state("f1", State::Other("restarting".into()));
-    w.run_for(60).await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 1);
-    w.fs_state(
-        "f1",
-        State::Exited {
-            code: 0,
-            oom: false,
-        },
-    );
-    w.pass().await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 2);
-    assert_eq!(
-        w.d.lock().unwrap().kept_logs,
-        ["md-fs-product-development-f1"]
-    );
-}
-
-#[tokio::test]
 async fn a_crashed_runner_s_logs_are_kept_before_it_is_removed() {
     let mut w = World::new();
     w.add("a", "running");
@@ -1456,34 +1131,6 @@ async fn a_runner_that_exits_right_after_a_cancel_is_not_a_crash() {
     assert_eq!(w.value("a"), "stopped");
 }
 
-/// After the first grant matara-docker lists the Floors as itself; the admin token is for setup only.
-#[tokio::test]
-async fn the_admin_token_is_for_setup_only() {
-    let mut w = World::new();
-    w.add("a", "running");
-    w.passes(5).await;
-    w.restart();
-    w.passes(5).await;
-    assert_eq!(w.m.lock().unwrap().admin_floor_lists, 1);
-}
-
-/// A token an admin revoked is noticed within `TOKEN_CHECK`, a new one minted, and floor-services moved onto it.
-#[tokio::test]
-async fn a_revoked_floor_services_token_is_replaced_within_the_check() {
-    let mut w = World::new();
-    w.pass().await;
-    for t in w.m.lock().unwrap().tokens.iter_mut() {
-        if t.scopes.contains(&"stations:serve".to_owned()) {
-            t.revoked = true;
-        }
-    }
-    w.run_for(9 * MIN).await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 1);
-    w.run_for(2 * MIN).await;
-    assert_eq!(w.starts("md-fs-product-development-f1"), 2);
-    assert_eq!(w.active_tokens(), 2);
-}
-
 /// Another install on the same Docker, for another Matara: neither touches what the other made.
 #[tokio::test]
 async fn another_install_s_containers_and_volumes_are_left_alone() {
@@ -1494,7 +1141,6 @@ async fn another_install_s_containers_and_volumes_are_left_alone() {
     {
         let mut m = other_m.lock().unwrap();
         m.floors.push("f9".into());
-        m.runtime.insert("r9".into(), json!({}));
         m.items.insert(
             "z".into(),
             It {
@@ -1513,7 +1159,6 @@ async fn another_install_s_containers_and_volumes_are_left_alone() {
         FakeMatara(other_m.clone(), w.clock.clone(), w.d.clone()),
         FakeDocker(w.d.clone(), other_m.clone(), "other".into()),
         w.clock.clone(),
-        FakeStore::default(),
     );
     for _ in 0..3 {
         other.pass().await;
@@ -1522,61 +1167,15 @@ async fn another_install_s_containers_and_volumes_are_left_alone() {
     assert!(other_m.lock().unwrap().violations.is_empty());
     let d = w.d.lock().unwrap();
     let names: Vec<&str> = d.containers.keys().map(String::as_str).collect();
-    assert_eq!(
-        names,
-        [
-            "md-fs-product-development-f1",
-            "md-run-build-a",
-            "other-fs-floor-f9-f9",
-            "other-run-build-z"
-        ]
-    );
+    assert_eq!(names, ["md-run-build-a", "other-run-build-z"]);
     assert_eq!(d.volumes.len(), 4);
 }
 
 // ---- Names
 
-/// A Floor renamed: floor-services is replaced under its new name (the old container goes, no stray), and the
-/// running runner is left as it is: it reaches floor-services by an alias of ids, which did not change.
+/// Adopt a runner under its old name and reuse its volumes until the item stops.
 #[tokio::test]
-async fn a_renamed_floor_replaces_floor_services_and_keeps_its_runners() {
-    let mut w = World::new();
-    w.add("a", "running");
-    w.pass().await;
-    let alias = w.d.lock().unwrap().containers["md-fs-product-development-f1"]
-        .1
-        .aliases
-        .clone();
-    w.m.lock()
-        .unwrap()
-        .floor_names
-        .insert("f1".into(), "Delivery".into());
-    w.passes(2).await;
-    let d = w.d.lock().unwrap();
-    let names: Vec<&str> = d.containers.keys().map(String::as_str).collect();
-    assert_eq!(names, ["md-fs-delivery-f1", "md-run-build-a"]);
-    assert_eq!(d.containers["md-fs-delivery-f1"].1.aliases, alias);
-    assert_eq!(
-        d.starts.iter().filter(|s| s.starts_with("md-run")).count(),
-        1
-    );
-    let url = |s: &Spec| {
-        s.env
-            .iter()
-            .find(|(k, _)| k == "MATARUNNER_FLOOR_SERVICES_URL")
-            .map(|(_, v)| v.clone())
-    };
-    assert_eq!(
-        url(&d.containers["md-run-build-a"].1),
-        Some(format!("http://{}:8080", alias[0]))
-    );
-}
-
-/// Containers and volumes made by the previous version (other names, same labels): the runner is adopted and left
-/// running, floor-services is replaced, and a restart of the runner goes on with its old volumes, which are
-/// removed once the item is stopped. Nothing is left behind.
-#[tokio::test]
-async fn containers_of_the_previous_version_are_adopted_or_replaced_and_the_work_kept() {
+async fn older_runners_are_adopted_and_their_work_is_kept() {
     let mut w = World::new();
     w.add("a", "running");
     w.pass().await;
@@ -1592,7 +1191,6 @@ async fn containers_of_the_previous_version_are_adopted_or_replaced_and_the_work
             d.containers.insert(to.into(), (i, spec, st));
         };
         rename("md-run-build-a", "md-wi-a");
-        rename("md-fs-product-development-f1", "md-fs-f1");
         for part in ["work", "home"] {
             let v = d.volumes.remove(&format!("md-run-build-a-{part}")).unwrap();
             d.volumes.insert(format!("md-wi-a-{part}"), v);
@@ -1604,13 +1202,6 @@ async fn containers_of_the_previous_version_are_adopted_or_replaced_and_the_work
         w.d.lock().unwrap().containers.contains_key("md-wi-a"),
         "the runner is adopted"
     );
-    assert!(
-        w.d.lock()
-            .unwrap()
-            .containers
-            .contains_key("md-fs-product-development-f1")
-    );
-    assert!(!w.d.lock().unwrap().containers.contains_key("md-fs-f1"));
     // The old runner crashes; the new one goes on with the same volumes.
     w.d.lock().unwrap().containers.get_mut("md-wi-a").unwrap().2 = State::Exited {
         code: 1,
@@ -1631,8 +1222,7 @@ async fn containers_of_the_previous_version_are_adopted_or_replaced_and_the_work
     w.pass().await;
     let d = w.d.lock().unwrap();
     assert!(d.volumes.is_empty());
-    let names: Vec<&str> = d.containers.keys().map(String::as_str).collect();
-    assert_eq!(names, ["md-fs-product-development-f1"]);
+    assert!(d.containers.is_empty());
 }
 
 /// The station of an item is renamed while its runner runs: the runner is adopted under its old name, and the next
@@ -1645,7 +1235,7 @@ async fn a_station_renamed_mid_run_keeps_its_runner_and_its_work() {
     w.m.lock()
         .unwrap()
         .stations
-        .insert("a".into(), "Review".into());
+        .insert("a".into(), "Package".into());
     w.run_for(MIN).await;
     assert!(w.running("a"), "adopted under its old name");
     assert_eq!(w.starts("md-run-build-a"), 1);
@@ -1653,7 +1243,7 @@ async fn a_station_renamed_mid_run_keeps_its_runner_and_its_work() {
     w.pass().await;
     w.run_for(15).await;
     let d = w.d.lock().unwrap();
-    let (_, spec, st) = &d.containers["md-run-review-a"];
+    let (_, spec, st) = &d.containers["md-run-package-a"];
     assert_eq!(*st, State::Running);
     let mounts: Vec<&str> = spec.volumes.iter().map(|(v, _)| v.as_str()).collect();
     assert_eq!(mounts, ["md-run-build-a-work", "md-run-build-a-home"]);
@@ -1721,6 +1311,7 @@ async fn a_new_run_matara_asks_for_replaces_the_runner_on_its_volumes() {
     w.run_for(30 * MIN).await;
     assert_eq!(w.starts("md-run-build-a"), 2, "asked once, done once");
     assert_eq!(w.reports("a").len(), 2);
+    assert_eq!(w.m.lock().unwrap().minted.len(), 2);
 }
 
 /// Matara asked for a new run and holds the item (`held_not_responding`, after 3 in a row): the runner is removed
@@ -1780,7 +1371,6 @@ async fn a_paused_runner_is_left_alone_until_matara_asks_for_a_new_run() {
     w.pause("a");
     w.run_for(30 * MIN).await;
     assert_eq!(w.runner("a"), Some(State::Paused));
-    assert!(w.d.lock().unwrap().unpauses.is_empty());
     assert_eq!(w.reports("a").len(), 1);
     w.ask_new_run("a");
     w.pass().await;
@@ -1788,29 +1378,6 @@ async fn a_paused_runner_is_left_alone_until_matara_asks_for_a_new_run() {
     assert_eq!(w.starts("md-run-build-a"), 2);
     assert_eq!(w.actual("a").unwrap().run, 2);
     assert!(w.no_crash_reported("a"));
-}
-
-/// A paused floor-services is unpaused every pass it is seen paused: matara-docker never pauses one, and the
-/// Floor's runners need it. It is not replaced, and its runners are left as they are.
-#[tokio::test]
-async fn a_paused_floor_services_is_unpaused_each_pass() {
-    let mut w = World::new();
-    w.add("a", "running");
-    w.pass().await;
-    w.fs_state("f1", State::Paused);
-    w.pass().await;
-    assert_eq!(
-        w.d.lock().unwrap().unpauses,
-        ["md-fs-product-development-f1"]
-    );
-    w.fs_state("f1", State::Paused);
-    w.run_for(5).await;
-    w.fs_state("f1", State::Paused);
-    w.run_for(5).await;
-    assert_eq!(w.d.lock().unwrap().unpauses.len(), 3);
-    assert_eq!(w.starts("md-fs-product-development-f1"), 1);
-    assert!(w.running("a"));
-    assert_eq!(w.reports("a").len(), 1);
 }
 
 /// matara-docker restarts in the middle of honouring a new run, after the old container is removed and before the

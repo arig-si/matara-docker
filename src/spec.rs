@@ -1,50 +1,16 @@
 //! The containers matara-docker makes: names, env, volumes, files. Pure.
 
 use crate::config::Config;
-use crate::model::{File, Floor, Role, Run, Secret, Spec};
+use crate::model::{Run, Spec};
 
-/// The user of the floor-services image; its token files belong to it.
-pub const FLOOR_SERVICES_UID: u64 = 10001;
-/// The runner's user, set on the container whatever the image says: a Floor's own image
-/// (`runtime.docker.image`) may leave its user as root, and a runner never runs as root.
+/// Set on the container even when the Revision image defaults to root.
+pub const RUNNER_UID: u64 = 1000;
 pub const RUNNER_USER: &str = "1000:1000";
+pub const RUNNER_TOKEN_PATH: &str = "/run/matara/token";
 
-/// The env floor-services reads (`src/config.rs` of matara-floor-services, main at 2612aa9). Set
-/// `FLOOR_SERVICES_CONFIG_RS` to that file to check this list against it in the tests.
-#[cfg(test)]
-pub const FLOOR_SERVICES_READS: [&str; 11] = [
-    "MATARA_URL",
-    "MATARA_FLOOR_ID",
-    "FLOOR_SERVICES_LISTEN",
-    "FLOOR_SERVICES_TOKEN_FILE",
-    "FLOOR_SERVICES_TOKENS_DIR",
-    "FLOOR_SERVICES_LOG_FORMAT",
-    "FLOOR_SERVICES_WORK_DIR",
-    "FLOOR_SERVICES_URL",
-    "WALGIT_URL",
-    "WALGIT_TOKEN_FILE",
-    "WALGIT_REPOSITORY_PREFIX",
-];
-
-/// The `MATARUNNER_` env the runner reads (`src/config.rs` of matarunner, main at f7d57b9); `MATARUNNER_CONFIG_RS`
-/// checks it in the tests as above.
-#[cfg(test)]
-pub const RUNNER_READS: [&str; 9] = [
-    "MATARUNNER_FLOOR_SERVICES_URL",
-    "MATARUNNER_STATION_ID",
-    "MATARUNNER_WORK_ITEM_ID",
-    "MATARUNNER_LISTEN",
-    "MATARUNNER_WORKDIR",
-    "MATARUNNER_HOME",
-    "MATARUNNER_LOG_FORMAT",
-    "MATARUNNER_MODEL_PROXY_URL",
-    "MATARUNNER_MODEL_PROXY_KEY",
-];
 const PORT: u16 = 8080;
 const RUNNER_MEMORY: i64 = 2 << 30;
 const RUNNER_CPUS: i64 = 1_000_000_000;
-const FLOOR_SERVICES_MEMORY: i64 = 512 << 20;
-const FLOOR_SERVICES_CPUS: i64 = 1_000_000_000;
 
 /// Lowercase letters, digits and single '-', at most `max` long: a name Docker accepts, read by people.
 pub fn slug(s: &str, max: usize) -> String {
@@ -77,22 +43,6 @@ fn prefix(c: &Config) -> &str {
     c.compose_project.as_deref().unwrap_or(&c.instance)
 }
 
-/// The floor-services container's name, for people: it follows the Floor's name, so a rename replaces it.
-pub fn floor_services_name(c: &Config, floor: &Floor) -> String {
-    format!(
-        "{}-fs-{}-{}",
-        prefix(c),
-        slug(&floor.name, 32),
-        short(&floor.id, 6)
-    )
-}
-
-/// The name runners reach their floor-services by: a network alias from ids only, so a Floor rename (which
-/// replaces floor-services under a new container name) never cuts off running runners.
-pub fn floor_services_host(c: &Config, floor: &str) -> String {
-    format!("{}-fs-{floor}", c.instance)
-}
-
 pub fn runner_name(c: &Config, run: &Run) -> String {
     format!(
         "{}-run-{}-{}",
@@ -109,74 +59,15 @@ fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One floor-services per Floor, on the Floor's own `serves` identity. Its tokens are files put into the
-/// container before it starts (owned by its user, mode 0400); they are not in its env.
-pub fn floor_services(c: &Config, f: &Floor, token: &Secret) -> Spec {
-    let name = floor_services_name(c, f);
-    let floor = f.id.as_str();
-    let host = floor_services_host(c, floor);
-    let url = format!("http://{host}:{PORT}");
-    let mut e = env(&[
-        ("MATARA_URL", &c.matara_url),
-        ("MATARA_FLOOR_ID", floor),
-        ("FLOOR_SERVICES_TOKEN_FILE", "/run/matara/token"),
-        ("FLOOR_SERVICES_URL", &url),
-        ("FLOOR_SERVICES_LOG_FORMAT", "json"),
-        ("FLOOR_SERVICES_WORK_DIR", "/tmp"),
-    ]);
-    let file = |path: &str, content: &Secret| File {
-        path: path.into(),
-        content: content.clone(),
-        uid: FLOOR_SERVICES_UID,
-        mode: 0o400,
-    };
-    let mut files = vec![file("/run/matara/token", token)];
-    if let Some((walgit_url, walgit_token)) = &c.walgit {
-        e.extend(env(&[
-            ("WALGIT_URL", walgit_url),
-            ("WALGIT_TOKEN_FILE", "/run/matara/walgit-token"),
-            ("WALGIT_REPOSITORY_PREFIX", floor),
-        ]));
-        files.push(file("/run/matara/walgit-token", walgit_token));
-    }
-    Spec {
-        name,
-        service: format!("floor-services-{}", slug(&f.name, 32)),
-        aliases: vec![host],
-        role: Role::FloorServices,
-        floor: floor.into(),
-        item: None,
-        image: c.floor_services_image.clone(),
-        image_id: String::new(),
-        user: Some(format!("{FLOOR_SERVICES_UID}:{FLOOR_SERVICES_UID}")),
-        env: e,
-        volumes: Vec::new(),
-        files,
-        network: c.network.clone(),
-        memory_bytes: FLOOR_SERVICES_MEMORY,
-        nano_cpus: FLOOR_SERVICES_CPUS,
-        // Docker restarts it on failure, with its own backoff (doubling, to a minute), and keeps its logs.
-        restart_on_failure: true,
-    }
-}
-
-/// The runner image of a Revision: `runtime.docker.image` when set, else the default.
-pub fn runner_image(c: &Config, runtime: &serde_json::Value) -> String {
-    runtime
-        .pointer("/docker/image")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| c.runner_image.clone(), str::to_owned)
-}
-
-/// The runner of one Work Item. It talks only to its Floor's floor-services (and the model proxy, when one is
-/// configured); it holds no Matara credential.
-pub fn runner(c: &Config, floor: &str, run: &Run, image: &str) -> Spec {
+/// The runner of one Work Item, using the launch details from its Floor's run list.
+pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
     let name = runner_name(c, run);
-    let fs = format!("http://{}:{PORT}", floor_services_host(c, floor));
+    let generation = run.next_run().to_string();
     let listen = format!("0.0.0.0:{PORT}");
     let mut e = env(&[
-        ("MATARUNNER_FLOOR_SERVICES_URL", &fs),
+        ("MATARUNNER_ENGINE_URL", &c.matara_url),
+        ("MATARUNNER_RUN", &generation),
+        ("MATARUNNER_RUNNER_TOKEN_FILE", RUNNER_TOKEN_PATH),
         ("MATARUNNER_STATION_ID", &run.supplying_station_id),
         ("MATARUNNER_WORK_ITEM_ID", &run.work_item_id),
         ("MATARUNNER_LISTEN", &listen),
@@ -197,67 +88,52 @@ pub fn runner(c: &Config, floor: &str, run: &Run, image: &str) -> Spec {
         ],
         name,
         service: format!("runner-{}", slug(&run.station_name, 32)),
-        aliases: Vec::new(),
-        role: Role::Runner,
         floor: floor.into(),
-        item: Some(run.work_item_id.clone()),
-        image: image.into(),
+        item: run.work_item_id.clone(),
+        image: run
+            .image
+            .as_ref()
+            .filter(|image| !image.trim().is_empty())
+            .unwrap_or(&c.runner_image)
+            .clone(),
         image_id: String::new(),
         user: Some(RUNNER_USER.into()),
         env: e,
-        files: Vec::new(),
         network: c.network.clone(),
         memory_bytes: RUNNER_MEMORY,
         nano_cpus: RUNNER_CPUS,
-        // A runner that exits is a crash Matara hears of; matara-docker restarts it after the backoff.
-        restart_on_failure: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::model::{Secret, Wanted};
 
     pub fn config() -> Config {
         Config {
-            matara_url: "http://matara:8080".into(),
-            admin_token: Secret::new("admin-secret"),
+            matara_url: "https://matara.example.com".into(),
+            runtime_token: Secret::new("runtime-secret"),
             instance: "md".into(),
             compose_project: None,
             network: "net".into(),
             runner_image: "matarunner".into(),
-            floor_services_image: "floor-services".into(),
-            state_dir: "/s".into(),
             poll: std::time::Duration::from_secs(5),
-            walgit: Some(("http://walgit:8080".into(), Secret::new("walgit-secret"))),
             model_proxy: None,
-        }
-    }
-
-    fn floor() -> Floor {
-        Floor {
-            id: "01a221cf-47ae-75a4-afdf-13077118f964".into(),
-            name: "Product Development".into(),
         }
     }
 
     #[test]
     fn names_are_readable_and_short() {
         assert_eq!(slug("  Product   Development! ", 32), "product-development");
-        assert_eq!(slug("QA & Design / Review", 32), "qa-design-review");
+        assert_eq!(slug("QA & Design / Testing", 32), "qa-design-testing");
         assert_eq!(slug("Ünïcode only", 32), "n-code-only");
         assert_eq!(slug("!!!", 32), "x");
         assert_eq!(slug(&"a-".repeat(40), 9), "a-a-a-a-a");
-        assert_eq!(short("01a221f6-9119-773b-8aef-c81b3a878dec", 8), "3a878dec");
+        assert_eq!(short("018cc251-f400-7000-8000-00003a878dec", 8), "3a878dec");
         let mut c = config();
-        let run: Run = serde_json::from_value(json!({
-            "work_item_id": "01a221f6-9119-773b-8aef-c81b3a878dec", "floor_revision_id": "r",
-            "supplying_station_id": "s", "station_name": "QA Design",
-            "wanted": {"value": "running", "reason": null}, "actual": null
-        }))
-        .unwrap();
-        let r = runner(&c, &floor().id, &run, "img");
+        let run = run_of("QA Design");
+        let r = runner(&c, "floor-id", &run);
         assert_eq!(r.name, "md-run-qa-design-3a878dec");
         assert_eq!(r.service, "runner-qa-design");
         let vols: Vec<&str> = r.volumes.iter().map(|(v, _)| v.as_str()).collect();
@@ -270,29 +146,24 @@ mod tests {
         );
         c.compose_project = Some("matara-stack".into());
         assert_eq!(
-            floor_services(&c, &floor(), &Secret::new("t")).name,
-            "matara-stack-fs-product-development-18f964"
-        );
-        assert_eq!(
-            runner(&c, &floor().id, &run, "img").name,
+            runner(&c, "floor-id", &run).name,
             "matara-stack-run-qa-design-3a878dec"
-        );
-        // Runners reach floor-services by an alias of ids, whatever the Floor is called.
-        assert!(
-            r.env
-                .iter()
-                .any(|(k, v)| k == "MATARUNNER_FLOOR_SERVICES_URL"
-                    && v == "http://md-fs-01a221cf-47ae-75a4-afdf-13077118f964:8080")
         );
     }
 
     fn run_of(station: &str) -> Run {
-        serde_json::from_value(json!({
-            "work_item_id": "01a221f6-9119-773b-8aef-c81b3a878dec", "floor_revision_id": "r",
-            "supplying_station_id": "s", "station_name": station,
-            "wanted": {"value": "running", "reason": null}, "actual": null
-        }))
-        .unwrap()
+        Run {
+            work_item_id: "018cc251-f400-7000-8000-00003a878dec".into(),
+            supplying_station_id: "station-id".into(),
+            station_name: station.into(),
+            wanted: Wanted {
+                value: "running".into(),
+                reason: None,
+                run: 0,
+            },
+            actual: None,
+            image: None,
+        }
     }
 
     #[test]
@@ -308,28 +179,19 @@ mod tests {
         // Cut where a '-' would end it: the cut part never ends in '-', so the suffix stays one '-' away.
         let at_dash = runner_name(&c, &run_of("Quality Assurance and ReleasesX Y"));
         assert_eq!(at_dash, "md-run-quality-assurance-and-releasesx-3a878dec");
-        let f = Floor {
-            id: floor().id,
-            name: long.into(),
-        };
-        assert_eq!(
-            floor_services_name(&c, &f),
-            "md-fs-quality-assurance-and-release-en-18f964"
-        );
     }
 
     #[test]
     fn names_and_labels_follow_the_compose_project_when_one_is_set() {
         use crate::docker::{INSTANCE, container_labels, volume_labels};
         let mut c = config();
-        c.compose_project = Some("matara-trial".into());
-        let r = runner(&c, &floor().id, &run_of("QA Design"), "img");
-        assert_eq!(r.name, "matara-trial-run-qa-design-3a878dec");
-        assert_eq!(r.volumes[0].0, "matara-trial-run-qa-design-3a878dec-work");
-        let fs = floor_services(&c, &floor(), &Secret::new("t"));
-        assert_eq!(fs.name, "matara-trial-fs-product-development-18f964");
-        // The alias runners reach floor-services by stays on the instance, never the project.
-        assert_eq!(fs.aliases, ["md-fs-01a221cf-47ae-75a4-afdf-13077118f964"]);
+        c.compose_project = Some("example-project".into());
+        let r = runner(&c, "floor-id", &run_of("QA Design"));
+        assert_eq!(r.name, "example-project-run-qa-design-3a878dec");
+        assert_eq!(
+            r.volumes[0].0,
+            "example-project-run-qa-design-3a878dec-work"
+        );
         let l = container_labels(&c.instance, c.compose_project.as_deref(), &r);
         let get = |k: &str| l.get(k).map(String::as_str);
         assert_eq!(
@@ -337,7 +199,7 @@ mod tests {
             Some("md"),
             "the instance label is what is filtered on"
         );
-        assert_eq!(get("com.docker.compose.project"), Some("matara-trial"));
+        assert_eq!(get("com.docker.compose.project"), Some("example-project"));
         assert_eq!(get("com.docker.compose.service"), Some("runner-qa-design"));
         assert_eq!(get("com.docker.compose.container-number"), Some("1"));
         assert_eq!(get("com.docker.compose.oneoff"), Some("False"));
@@ -347,7 +209,7 @@ mod tests {
         );
         assert_eq!(
             get("matara.work-item"),
-            Some("01a221f6-9119-773b-8aef-c81b3a878dec")
+            Some("018cc251-f400-7000-8000-00003a878dec")
         );
         let v = volume_labels(
             &c.instance,
@@ -365,87 +227,39 @@ mod tests {
     #[test]
     fn the_revision_names_the_runner_image_or_the_default_is_used() {
         let c = config();
-        assert_eq!(
-            runner_image(&c, &json!({"docker": {"image": "mine:dev"}})),
-            "mine:dev"
-        );
-        assert_eq!(runner_image(&c, &json!({})), "matarunner");
-        assert_eq!(
-            runner_image(&c, &json!({"docker": {"image": ""}})),
-            "matarunner"
-        );
+        let mut run = run_of("Build");
+        run.image = Some("mine:dev".into());
+        assert_eq!(runner(&c, "f1", &run).image, "mine:dev");
+        run.image = None;
+        assert_eq!(runner(&c, "f1", &run).image, "matarunner");
+        run.image = Some(" ".into());
+        assert_eq!(runner(&c, "f1", &run).image, "matarunner");
     }
 
     #[test]
-    fn floor_services_tokens_are_files_not_env() {
-        let s = floor_services(&config(), &floor(), &Secret::new("fs-secret"));
-        assert!(s.env.iter().all(|(_, v)| !v.contains("secret")));
-        assert_eq!(s.files.len(), 2);
-        assert!(s.files.iter().all(|f| f.mode == 0o400));
-        assert_eq!(s.name, "md-fs-product-development-18f964");
-        assert_eq!(s.aliases, ["md-fs-01a221cf-47ae-75a4-afdf-13077118f964"]);
-    }
-
-    /// The names quoted in a config file, e.g. `var("WALGIT_URL")`.
-    fn quoted(path: &str, prefixes: &[&str]) -> std::collections::BTreeSet<String> {
-        let text = std::fs::read_to_string(path).unwrap();
-        text.split('"')
-            .skip(1)
-            .step_by(2)
-            .filter(|w| prefixes.iter().any(|p| w.starts_with(p)))
-            .filter(|w| w.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    #[test]
-    fn floor_services_is_given_only_env_it_reads() {
+    fn the_runner_receives_direct_launch_and_model_proxy_settings() {
         let mut c = config();
-        c.model_proxy = Some(("http://proxy".into(), Secret::new("k")));
-        let s = floor_services(&c, &floor(), &Secret::new("t"));
-        for (k, _) in &s.env {
-            assert!(FLOOR_SERVICES_READS.contains(&k.as_str()), "{k}");
-        }
-        assert!(s.env.iter().any(|(k, _)| k == "WALGIT_REPOSITORY_PREFIX"));
-        if let Ok(path) = std::env::var("FLOOR_SERVICES_CONFIG_RS") {
-            let read = quoted(&path, &["MATARA_", "FLOOR_SERVICES_", "WALGIT_"]);
-            for n in FLOOR_SERVICES_READS {
-                assert!(read.contains(n), "floor-services no longer reads {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_runner_is_given_only_env_it_reads() {
-        let mut c = config();
-        c.model_proxy = Some(("http://proxy".into(), Secret::new("k")));
-        let run: Run = serde_json::from_value(json!({
-            "work_item_id": "w", "floor_revision_id": "r", "supplying_station_id": "s", "station_name": "Build",
-            "wanted": {"value": "running", "reason": null}, "actual": null
-        }))
-        .unwrap();
-        let s = runner(&c, "f1", &run, "img");
-        for (k, _) in &s.env {
-            assert!(RUNNER_READS.contains(&k.as_str()), "{k}");
-        }
-        assert_eq!(s.user.as_deref(), Some(RUNNER_USER));
-        if let Ok(path) = std::env::var("MATARUNNER_CONFIG_RS") {
-            let read = quoted(&path, &["MATARUNNER_"]);
-            for n in RUNNER_READS {
-                assert!(read.contains(n), "the runner no longer reads {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_new_token_changes_the_hash() {
-        let c = config();
-        let a = floor_services(&c, &floor(), &Secret::new("one"));
-        let b = floor_services(&c, &floor(), &Secret::new("two"));
-        assert_ne!(a.hash(), b.hash());
+        c.model_proxy = Some(("https://proxy.example.com".into(), Secret::new("proxy-key")));
+        let mut run = run_of("Build");
+        run.wanted.run = 5;
+        let s = runner(&c, "f1", &run);
+        let env: std::collections::BTreeMap<_, _> = s
+            .env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(env["MATARUNNER_ENGINE_URL"], c.matara_url);
+        assert_eq!(env["MATARUNNER_STATION_ID"], run.supplying_station_id);
+        assert_eq!(env["MATARUNNER_WORK_ITEM_ID"], run.work_item_id);
+        assert_eq!(env["MATARUNNER_RUN"], "5");
+        assert_eq!(env["MATARUNNER_RUNNER_TOKEN_FILE"], "/run/matara/token");
         assert_eq!(
-            a.hash(),
-            floor_services(&c, &floor(), &Secret::new("one")).hash()
+            env["MATARUNNER_MODEL_PROXY_URL"],
+            "https://proxy.example.com"
         );
+        assert_eq!(env["MATARUNNER_MODEL_PROXY_KEY"], "proxy-key");
+        assert_eq!(s.user.as_deref(), Some("1000:1000"));
+        assert_eq!(s.memory_bytes, 2 << 30);
+        assert_eq!(s.nano_cpus, 1_000_000_000);
     }
 }

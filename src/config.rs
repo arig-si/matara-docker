@@ -1,19 +1,17 @@
 //! Configuration from the environment.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::model::Secret;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Matara's base URL as every container on the network reaches it, e.g. `http://matara:8080`.
+    /// Matara's base URL as every container on the network reaches it, e.g. `https://matara.example.com`.
     pub matara_url: String,
-    /// The admin credential: used only to set up identities (Service Accounts, grants, tokens), and to list the
-    /// Floors until the first grant gives matara-docker its own `runs` token.
-    pub admin_token: Secret,
+    /// The runtime credential for the Matara REST API.
+    pub runtime_token: Secret,
     /// This install, unique on the machine and in Matara: the `matara.instance` label on everything it makes (and
-    /// the only label it touches), the prefix of container, volume and account names. Required, no default, so
+    /// the only label it touches), the prefix of container and volume names. Required, no default, so
     /// two installs never take each other's containers for strays.
     pub instance: String,
     /// The compose project to list its containers and volumes under (`com.docker.compose.*` labels), so they show
@@ -21,13 +19,9 @@ pub struct Config {
     pub compose_project: Option<String>,
     /// The Docker network every container joins.
     pub network: String,
-    /// The runner image when a Revision names none in `runtime.docker.image`.
+    /// The configured base runner image when a Revision names none in `runtime.docker.image`.
     pub runner_image: String,
-    pub floor_services_image: String,
-    /// Where it keeps the tokens it minted.
-    pub state_dir: PathBuf,
     pub poll: Duration,
-    pub walgit: Option<(String, Secret)>,
     pub model_proxy: Option<(String, Secret)>,
 }
 
@@ -60,19 +54,12 @@ impl Config {
         )
         .trim_end_matches('/')
         .to_owned();
-        let token_file = required(
-            "MATARA_TOKEN_FILE",
-            "a file holding an admin token of Matara",
-        );
+        let token_file = required("MATARA_TOKEN_FILE", "a file holding a Matara runtime token");
         let network = required(
             "MATARA_DOCKER_NETWORK",
             "the Docker network the stack runs on",
         );
         let runner_image = required("MATARA_DOCKER_RUNNER_IMAGE", "the default runner image");
-        let floor_services_image = required(
-            "MATARA_DOCKER_FLOOR_SERVICES_IMAGE",
-            "the floor-services image",
-        );
         let instance = required(
             "MATARA_DOCKER_INSTANCE",
             "a name for this install, unique on this machine",
@@ -98,9 +85,6 @@ impl Config {
                     .into(),
             );
         }
-        let state_dir = PathBuf::from(
-            var("MATARA_DOCKER_STATE_DIR").unwrap_or_else(|| "/var/lib/matara-docker".into()),
-        );
         let poll = match var("MATARA_DOCKER_POLL_SECONDS").map(|v| v.parse::<u64>()) {
             None => Duration::from_secs(5),
             Some(Ok(n)) if n > 0 => Duration::from_secs(n),
@@ -123,9 +107,8 @@ impl Config {
                 None
             }
         };
-        let walgit = pair("WALGIT_URL", "WALGIT_TOKEN_FILE");
         let model_proxy = pair("MODEL_PROXY_URL", "MODEL_PROXY_KEY_FILE");
-        let admin_token = if token_file.is_empty() {
+        let runtime_token = if token_file.is_empty() {
             None
         } else {
             match read_secret("MATARA_TOKEN_FILE", &token_file) {
@@ -141,15 +124,12 @@ impl Config {
         }
         Ok(Config {
             matara_url,
-            admin_token: admin_token.expect("checked above"),
+            runtime_token: runtime_token.expect("checked above"),
             instance,
             compose_project,
             network,
             runner_image,
-            floor_services_image,
-            state_dir,
             poll,
-            walgit,
             model_proxy,
         })
     }
@@ -165,12 +145,5 @@ mod tests {
         assert!(e.iter().any(|e| e.starts_with("MATARA_URL")));
         assert!(e.iter().any(|e| e.starts_with("MATARA_DOCKER_NETWORK")));
         assert!(e.iter().any(|e| e.starts_with("MATARA_TOKEN_FILE")));
-    }
-
-    #[test]
-    fn walgit_url_needs_its_token() {
-        let e =
-            Config::from_vars(|k| (k == "WALGIT_URL").then(|| "http://walgit".into())).unwrap_err();
-        assert!(e.iter().any(|e| e.contains("go together")));
     }
 }

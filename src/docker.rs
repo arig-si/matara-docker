@@ -6,8 +6,8 @@ use bollard::errors::Error as BollardError;
 use std::sync::{Arc, Mutex};
 
 use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, HostConfig, Mount, MountType,
-    NetworkingConfig, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
+    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, Mount, MountType,
+    VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
@@ -15,10 +15,12 @@ use bollard::query_parameters::{
     RemoveVolumeOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
+use tokio::sync::OnceCell;
 
 use crate::decide::FromDocker;
-use crate::model::{Container, Role, Spec, State, Volume};
+use crate::model::{Container, Secret, Spec, State, Volume};
 use crate::ports::{Docker, Pull};
+use crate::spec::{RUNNER_TOKEN_PATH, RUNNER_UID};
 
 /// The install a thing belongs to (`MATARA_DOCKER_INSTANCE`). Nothing without this instance's value is ever
 /// listed, changed or removed.
@@ -31,7 +33,7 @@ pub const IMAGE: &str = "matara.image";
 pub const IMAGE_ID: &str = "matara.image-id";
 
 pub struct Engine {
-    docker: bollard::Docker,
+    docker: OnceCell<bollard::Docker>,
     /// Pulls under way or finished and not yet told, by image name.
     pulls: Arc<Mutex<HashMap<String, Pull>>>,
     compose_project: Option<String>,
@@ -52,17 +54,16 @@ pub fn container_labels(
     compose_project: Option<&str>,
     spec: &Spec,
 ) -> HashMap<String, String> {
+    let hash = spec.hash();
     let mut l = HashMap::from([
         (INSTANCE.to_owned(), instance.to_owned()),
-        (ROLE.to_owned(), spec.role.label().to_owned()),
+        (ROLE.to_owned(), "runner".into()),
         (FLOOR.to_owned(), spec.floor.clone()),
-        (SPEC.to_owned(), spec.hash()),
+        (ITEM.to_owned(), spec.item.clone()),
+        (SPEC.to_owned(), hash.clone()),
         (IMAGE.to_owned(), spec.image.clone()),
         (IMAGE_ID.to_owned(), spec.image_id.clone()),
     ]);
-    if let Some(i) = &spec.item {
-        l.insert(ITEM.into(), i.clone());
-    }
     // Listed under the install's compose project, as services compose's file does not declare: compose and
     // Docker Desktop group them, `compose up` and `down` leave them (orphans, with a warning), and only
     // `--remove-orphans` removes them.
@@ -80,7 +81,7 @@ pub fn container_labels(
             ("com.docker.compose.oneoff".to_owned(), "False".to_owned()),
             // `compose ps` lists only containers with a config hash; for a service compose's file does not
             // declare, `compose up` never compares it.
-            ("com.docker.compose.config-hash".to_owned(), spec.hash()),
+            ("com.docker.compose.config-hash".to_owned(), hash),
         ]);
     }
     l
@@ -96,10 +97,8 @@ pub fn volume_labels(
     let mut labels = HashMap::from([
         (INSTANCE.to_owned(), instance.to_owned()),
         (FLOOR.to_owned(), spec.floor.clone()),
+        (ITEM.to_owned(), spec.item.clone()),
     ]);
-    if let Some(i) = &spec.item {
-        labels.insert(ITEM.into(), i.clone());
-    }
     if let Some(p) = compose_project {
         labels.insert("com.docker.compose.project".into(), p.to_owned());
         labels.insert("com.docker.compose.volume".into(), volume.to_owned());
@@ -108,14 +107,19 @@ pub fn volume_labels(
 }
 
 impl Engine {
-    pub fn connect(name: &str, compose_project: Option<String>) -> Result<Self, String> {
-        let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| e.to_string())?;
-        Ok(Engine {
-            docker,
+    pub fn new(name: &str, compose_project: Option<String>) -> Self {
+        Engine {
+            docker: OnceCell::new(),
             pulls: Arc::default(),
             compose_project,
             name: name.into(),
-        })
+        }
+    }
+
+    fn client(&self) -> &bollard::Docker {
+        self.docker
+            .get()
+            .expect("Docker was initialized by the snapshot")
     }
 
     fn filter(&self) -> HashMap<String, Vec<String>> {
@@ -125,46 +129,48 @@ impl Engine {
         )])
     }
 
-    /// A tar of the spec's files, with their directories (0500), owner and mode.
-    fn archive(spec: &Spec) -> Result<Vec<u8>, String> {
-        let mut b = tar::Builder::new(Vec::new());
-        let mut dirs = std::collections::BTreeSet::new();
-        for f in &spec.files {
-            let path = f.path.trim_start_matches('/');
-            if let Some((dir, _)) = path.rsplit_once('/') {
-                // Only the file's own folder: the image's folders above it are left as they are.
-                if dirs.insert(dir.to_owned()) {
-                    let mut h = tar::Header::new_gnu();
-                    h.set_entry_type(tar::EntryType::Directory);
-                    h.set_mode(0o500);
-                    h.set_uid(f.uid);
-                    h.set_gid(f.uid);
-                    h.set_size(0);
-                    b.append_data(&mut h, format!("{dir}/"), std::io::empty())
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            let data = f.content.expose().as_bytes();
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(f.mode);
-            h.set_uid(f.uid);
-            h.set_gid(f.uid);
-            h.set_size(data.len() as u64);
-            b.append_data(&mut h, path, data)
-                .map_err(|e| e.to_string())?;
-        }
-        b.into_inner().map_err(|e| e.to_string())
+    /// Docker extracts the tar as root, with the runner's UID and private modes in the headers.
+    fn archive(token: &Secret) -> Result<Vec<u8>, String> {
+        let mut archive = tar::Builder::new(Vec::new());
+        let path = RUNNER_TOKEN_PATH.trim_start_matches('/');
+        let (dir, _) = path.rsplit_once('/').expect("runner token has a directory");
+        let mut folder = tar::Header::new_gnu();
+        folder.set_entry_type(tar::EntryType::Directory);
+        folder.set_mode(0o500);
+        folder.set_uid(RUNNER_UID);
+        folder.set_gid(RUNNER_UID);
+        folder.set_size(0);
+        archive
+            .append_data(&mut folder, dir, std::io::empty())
+            .map_err(|e| e.to_string())?;
+
+        let data = token.expose().as_bytes();
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_mode(0o400);
+        file.set_uid(RUNNER_UID);
+        file.set_gid(RUNNER_UID);
+        file.set_size(data.len() as u64);
+        archive
+            .append_data(&mut file, path, data)
+            .map_err(|e| e.to_string())?;
+        archive.into_inner().map_err(|e| e.to_string())
     }
 }
 
 impl Docker for Engine {
     async fn seen(&self) -> Result<FromDocker, String> {
+        // Bollard checks for the local socket during initialization. Retry in the next pass if it is absent.
+        let docker = self
+            .docker
+            .get_or_try_init(|| async { bollard::Docker::connect_with_local_defaults() })
+            .await
+            .map_err(|e| e.to_string())?;
         let opts = ListContainersOptionsBuilder::default()
             .all(true)
             .filters(&self.filter())
             .build();
-        let list = self
-            .docker
+        let list = docker
             .list_containers(Some(opts))
             .await
             .map_err(|e| e.to_string())?;
@@ -182,8 +188,7 @@ impl Docker for Engine {
                 Some(ContainerSummaryStateEnum::CREATED) => State::Created,
                 Some(ContainerSummaryStateEnum::PAUSED) => State::Paused,
                 Some(ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD) => {
-                    let i = self
-                        .docker
+                    let i = docker
                         .inspect_container(&name, None)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -197,22 +202,16 @@ impl Docker for Engine {
             };
             containers.push(Container {
                 name,
-                role: match labels.get(ROLE).map(String::as_str) {
-                    Some("floor-services") => Some(Role::FloorServices),
-                    Some("runner") => Some(Role::Runner),
-                    _ => None,
-                },
+                is_runner: labels.get(ROLE).is_some_and(|role| role == "runner"),
                 floor: labels.get(FLOOR).cloned().unwrap_or_default(),
                 item: labels.get(ITEM).cloned(),
-                spec: labels.get(SPEC).cloned().unwrap_or_default(),
                 state,
             });
         }
         let opts = ListVolumesOptionsBuilder::default()
             .filters(&self.filter())
             .build();
-        let vols = self
-            .docker
+        let vols = docker
             .list_volumes(Some(opts))
             .await
             .map_err(|e| e.to_string())?;
@@ -234,7 +233,7 @@ impl Docker for Engine {
     }
 
     async fn image(&self, name: &str) -> Result<Option<String>, String> {
-        match self.docker.inspect_image(name).await {
+        match self.client().inspect_image(name).await {
             Ok(i) => Ok(i.id),
             Err(e) if status(&e) == Some(404) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -247,16 +246,24 @@ impl Docker for Engine {
             return;
         }
         pulls.insert(name.into(), Pull::Pulling);
-        let (docker, all, name) = (self.docker.clone(), self.pulls.clone(), name.to_owned());
+        let (docker, all, name) = (self.client().clone(), self.pulls.clone(), name.to_owned());
         tokio::spawn(async move {
-            let opts = CreateImageOptionsBuilder::default()
-                .from_image(&name)
-                .build();
-            let mut s = docker.create_image(Some(opts), None, None);
+            let mut opts = CreateImageOptionsBuilder::default().from_image(&name);
+            // The Engine API pulls all tags for a bare repository. Match `docker pull` instead.
+            let repository = name.rsplit('/').next().unwrap_or(&name);
+            if !repository.contains([':', '@']) {
+                opts = opts.tag("latest");
+            }
+            let mut s = docker.create_image(Some(opts.build()), None, None);
             let mut done = Ok(());
             while let Some(r) = s.next().await {
                 if let Err(e) = r {
-                    done = Err(e.to_string());
+                    let message = match e {
+                        BollardError::DockerStreamError { error } => error,
+                        BollardError::DockerResponseServerError { message, .. } => message,
+                        other => other.to_string(),
+                    };
+                    done = Err(message);
                     break;
                 }
             }
@@ -277,9 +284,9 @@ impl Docker for Engine {
         let opts = LogsOptionsBuilder::default()
             .stdout(true)
             .stderr(true)
-            .tail("40")
+            .tail("200")
             .build();
-        let mut s = self.docker.logs(name, Some(opts));
+        let mut s = self.client().logs(name, Some(opts));
         let mut out = String::new();
         while let Some(line) = s.next().await {
             out += &line.map_err(|e| e.to_string())?.to_string();
@@ -287,7 +294,7 @@ impl Docker for Engine {
         Ok(out)
     }
 
-    async fn start(&self, spec: &Spec) -> Result<(), String> {
+    async fn start(&self, spec: &Spec, token: &Secret) -> Result<(), String> {
         for (v, _) in &spec.volumes {
             let labels = volume_labels(&self.name, self.compose_project.as_deref(), spec, v);
             let req = VolumeCreateRequest {
@@ -295,7 +302,7 @@ impl Docker for Engine {
                 labels: Some(labels),
                 ..Default::default()
             };
-            self.docker
+            self.client()
                 .create_volume(req)
                 .await
                 .map_err(|e| format!("volume {v}: {e}"))?;
@@ -317,10 +324,6 @@ impl Docker for Engine {
             security_opt: Some(vec!["no-new-privileges".into()]),
             memory: Some(spec.memory_bytes),
             nano_cpus: Some(spec.nano_cpus),
-            restart_policy: spec.restart_on_failure.then_some(RestartPolicy {
-                name: Some(RestartPolicyNameEnum::ON_FAILURE),
-                maximum_retry_count: None,
-            }),
             ..Default::default()
         };
         let body = ContainerCreateBody {
@@ -338,48 +341,30 @@ impl Docker for Engine {
                 spec,
             )),
             host_config: Some(host),
-            networking_config: Some(NetworkingConfig {
-                endpoints_config: Some(HashMap::from([(
-                    spec.network.clone(),
-                    EndpointSettings {
-                        aliases: Some(spec.aliases.clone()),
-                        ..Default::default()
-                    },
-                )])),
-            }),
             ..Default::default()
         };
         let opts = CreateContainerOptionsBuilder::default()
             .name(&spec.name)
             .build();
-        self.docker
+        self.client()
             .create_container(Some(opts), body)
             .await
             .map_err(|e| format!("create {}: {e}", spec.name))?;
-        if !spec.files.is_empty() {
-            let tar = Engine::archive(spec)?;
-            let opts = UploadToContainerOptionsBuilder::default().path("/").build();
-            self.docker
-                .upload_to_container(&spec.name, Some(opts), bollard::body_full(tar.into()))
-                .await
-                .map_err(|e| format!("files of {}: {e}", spec.name))?;
-        }
-        self.docker
+        let tar = Engine::archive(token)?;
+        let opts = UploadToContainerOptionsBuilder::default().path("/").build();
+        self.client()
+            .upload_to_container(&spec.name, Some(opts), bollard::body_full(tar.into()))
+            .await
+            .map_err(|e| format!("runner token file for {}: {e}", spec.name))?;
+        self.client()
             .start_container(&spec.name, None)
             .await
             .map_err(|e| format!("start {}: {e}", spec.name))
     }
 
-    async fn unpause(&self, name: &str) -> Result<(), String> {
-        self.docker
-            .unpause_container(name)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
     async fn remove_container(&self, name: &str) -> Result<(), String> {
         let opts = RemoveContainerOptionsBuilder::default().force(true).build();
-        match self.docker.remove_container(name, Some(opts)).await {
+        match self.client().remove_container(name, Some(opts)).await {
             Err(e) if status(&e) != Some(404) => Err(e.to_string()),
             _ => Ok(()),
         }
@@ -387,9 +372,39 @@ impl Docker for Engine {
 
     async fn remove_volume(&self, name: &str) -> Result<(), String> {
         let opts = RemoveVolumeOptionsBuilder::default().build();
-        match self.docker.remove_volume(name, Some(opts)).await {
+        match self.client().remove_volume(name, Some(opts)).await {
             Err(e) if status(&e) != Some(404) => Err(e.to_string()),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn the_runner_token_archive_has_private_modes_and_runner_ownership() {
+        let token = Secret::new("runner-secret");
+        let tar = Engine::archive(&token).unwrap();
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut entries = archive.entries().unwrap();
+        let folder = entries.next().unwrap().unwrap();
+        assert_eq!(folder.path().unwrap().to_str(), Some("run/matara"));
+        assert!(folder.header().entry_type().is_dir());
+        assert_eq!(folder.header().mode().unwrap(), 0o500);
+        assert_eq!(folder.header().uid().unwrap(), 1000);
+        assert_eq!(folder.header().gid().unwrap(), 1000);
+        let mut file = entries.next().unwrap().unwrap();
+        assert_eq!(file.path().unwrap().to_str(), Some("run/matara/token"));
+        assert_eq!(file.header().mode().unwrap(), 0o400);
+        assert_eq!(file.header().uid().unwrap(), 1000);
+        assert_eq!(file.header().gid().unwrap(), 1000);
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        assert_eq!(content, token.expose());
+        assert!(entries.next().is_none());
     }
 }

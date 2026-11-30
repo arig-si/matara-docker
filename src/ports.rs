@@ -1,5 +1,4 @@
-//! The edges: Matara, Docker, the clock and the token store. Real adapters in `matara.rs`, `docker.rs` and
-//! `store.rs`; fakes in the scenarios.
+//! The edges: Matara, Docker and the clock. Real adapters in `matara.rs` and `docker.rs`.
 
 use time::OffsetDateTime;
 
@@ -24,55 +23,12 @@ impl std::fmt::Display for Error {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Account {
-    pub id: String,
-    pub name: String,
-    pub role: Option<String>,
-    pub status: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct TokenInfo {
-    pub id: String,
-    pub revoked_at: Option<String>,
-}
-
-/// A token just made: its id, and its secret (given once).
-#[derive(Debug, Clone)]
-pub struct Minted {
-    pub id: String,
-    pub secret: Secret,
-}
-
-/// Matara's REST API. Every call names the token it is made with.
+/// Matara's runtime REST API.
 #[allow(async_fn_in_trait)]
 pub trait Matara {
     async fn floors(&self, token: &Secret) -> Result<Vec<Floor>, Error>;
-    async fn accounts(&self, token: &Secret) -> Result<Vec<Account>, Error>;
-    /// A Service Account with role `viewer`.
-    async fn create_account(&self, token: &Secret, name: &str) -> Result<Account, Error>;
-    /// The purpose of the account's grant of the Floor; `NotFound` when it has none.
-    async fn grant(&self, token: &Secret, account: &str, floor: &str) -> Result<String, Error>;
-    async fn put_grant(
-        &self,
-        token: &Secret,
-        account: &str,
-        floor: &str,
-        purpose: &str,
-    ) -> Result<(), Error>;
-    async fn tokens(&self, token: &Secret, account: &str) -> Result<Vec<TokenInfo>, Error>;
-    async fn create_token(
-        &self,
-        token: &Secret,
-        account: &str,
-        name: &str,
-        scopes: &[&str],
-    ) -> Result<Minted, Error>;
-    async fn revoke_token(&self, token: &Secret, id: &str) -> Result<(), Error>;
     async fn runs(&self, token: &Secret, floor: &str) -> Result<Vec<Run>, Error>;
-    /// The `runtime` object of a Floor Revision.
-    async fn runtime(&self, token: &Secret, revision: &str) -> Result<serde_json::Value, Error>;
+    async fn runner_token(&self, token: &Secret, item: &str) -> Result<Secret, Error>;
     async fn report(&self, token: &Secret, item: &str, report: &Report) -> Result<(), Error>;
 }
 
@@ -89,9 +45,8 @@ pub trait Docker {
     fn pull_state(&self, name: &str) -> Pull;
     /// The last lines a container wrote, to keep them in matara-docker's log before it is removed.
     async fn logs(&self, name: &str) -> Result<String, String>;
-    /// Make the volumes (when missing) and the container, put the files in, start it.
-    async fn start(&self, spec: &Spec) -> Result<(), String>;
-    async fn unpause(&self, name: &str) -> Result<(), String>;
+    /// Make the volumes (when missing) and the container, copy the runner token in, start it.
+    async fn start(&self, spec: &Spec, token: &Secret) -> Result<(), String>;
     async fn remove_container(&self, name: &str) -> Result<(), String>;
     async fn remove_volume(&self, name: &str) -> Result<(), String>;
 }
@@ -106,14 +61,6 @@ pub enum Pull {
 
 pub trait Clock {
     fn now(&self) -> OffsetDateTime;
-}
-
-/// Where minted tokens are kept, by key, with their ids. Losing it costs a new mint, nothing else: the old ones
-/// are revoked then.
-pub trait Store {
-    fn get(&self, key: &str) -> Option<Minted>;
-    fn put(&self, key: &str, token: &Minted) -> Result<(), String>;
-    fn forget(&self, key: &str);
 }
 
 pub struct SystemClock;
