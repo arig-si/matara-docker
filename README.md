@@ -1,6 +1,6 @@
 # matara-docker
 
-> Looking to install and use Matara? Start at the [quickstart](https://github.com/arig-si/matara-ce#quickstart). This repository is one of Matara's components; the `matara` command downloads and runs it for you.
+> Looking to install and use Matara? Start at the [quickstart](https://arig-si.github.io/getting-started/quickstart/). This repository is one of Matara's components; the `matara` command downloads and runs it for you.
 
 Connecting matara-docker to an existing Matara? See [Install and run](#install-and-run). Changing matara-docker? See [Development](#development).
 
