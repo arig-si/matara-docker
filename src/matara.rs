@@ -94,9 +94,11 @@ impl Matara for Http {
         self.all(token, &format!("/floors/{floor}/runs")).await
     }
 
-    async fn runner_token(&self, token: &Secret, item: &str) -> Result<Secret, Error> {
+    async fn runner_token(&self, token: &Secret, item: &str, run: i64) -> Result<Secret, Error> {
         let path = format!("/items/{item}/runner-token");
-        let request = self.request(Method::POST, token, &path);
+        let request = self
+            .request(Method::POST, token, &path)
+            .json(&serde_json::json!({ "run": run }));
         let minted: Data<RunnerToken> = Self::send(request, &path)
             .await?
             .json()
@@ -112,5 +114,64 @@ impl Matara for Http {
         let path = format!("/items/{item}/actual");
         let request = self.request(Method::PUT, token, &path).json(report);
         Self::send(request, &path).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn runner_token_posts_the_assigned_run_as_a_json_integer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = Http::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+            }
+            assert!(request.starts_with("POST /rest/v1/items/item-1/runner-token HTTP/1.1\r\n"));
+            let headers = request.to_ascii_lowercase();
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line == "content-type: application/json")
+            );
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"run": 17})
+            );
+            let body = r#"{"data":{"token":"minted-token"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let minted = http
+            .runner_token(&Secret::new("runtime-token"), "item-1", 17)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(minted.unwrap().expose(), "minted-token");
     }
 }

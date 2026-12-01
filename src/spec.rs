@@ -62,14 +62,14 @@ fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 /// The runner of one Work Item, using the launch details from its Floor's run list.
 pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
     let name = runner_name(c, run);
-    let generation = run.next_run().to_string();
+    let generation = run.next_run();
     let listen = format!("0.0.0.0:{PORT}");
     let mut e = env(&[
-        ("MATARUNNER_MATARA_URL", &c.matara_url),
-        ("MATARUNNER_RUN", &generation),
+        ("MATARA_URL", &c.matara_url),
+        ("MATARA_RUN", &generation.to_string()),
         ("MATARUNNER_RUNNER_TOKEN_FILE", RUNNER_TOKEN_PATH),
-        ("MATARUNNER_STATION_ID", &run.supplying_station_id),
-        ("MATARUNNER_WORK_ITEM_ID", &run.work_item_id),
+        ("MATARA_STATION_ID", &run.supplying_station_id),
+        ("MATARA_WORK_ITEM_ID", &run.work_item_id),
         ("MATARUNNER_LISTEN", &listen),
         ("MATARUNNER_WORKDIR", "/work"),
         ("MATARUNNER_HOME", "/home/matarunner/.matarunner"),
@@ -90,6 +90,7 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
         service: format!("runner-{}", slug(&run.station_name, 32)),
         floor: floor.into(),
         item: run.work_item_id.clone(),
+        generation,
         image: run
             .image
             .as_ref()
@@ -248,10 +249,18 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        assert_eq!(env["MATARUNNER_MATARA_URL"], c.matara_url);
-        assert_eq!(env["MATARUNNER_STATION_ID"], run.supplying_station_id);
-        assert_eq!(env["MATARUNNER_WORK_ITEM_ID"], run.work_item_id);
-        assert_eq!(env["MATARUNNER_RUN"], "5");
+        assert_eq!(env["MATARA_URL"], c.matara_url);
+        assert_eq!(env["MATARA_STATION_ID"], run.supplying_station_id);
+        assert_eq!(env["MATARA_WORK_ITEM_ID"], run.work_item_id);
+        assert_eq!(env["MATARA_RUN"], "5");
+        for legacy_key in [
+            "MATARUNNER_MATARA_URL",
+            "MATARUNNER_STATION_ID",
+            "MATARUNNER_WORK_ITEM_ID",
+            "MATARUNNER_RUN",
+        ] {
+            assert!(!env.contains_key(legacy_key), "unexpected {legacy_key}");
+        }
         assert_eq!(env["MATARUNNER_RUNNER_TOKEN_FILE"], "/run/matara/token");
         assert_eq!(
             env["MATARUNNER_MODEL_PROXY_URL"],
