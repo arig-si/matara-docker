@@ -32,11 +32,12 @@ pub struct Item {
     pub spec: Spec,
 }
 
-/// What Docker shows: every container and volume with matara-docker's label, and the images the specs name.
+/// What Docker shows for this installation, and the images the specs name.
 #[derive(Debug, Clone, Default)]
 pub struct FromDocker {
     pub containers: Vec<Container>,
     pub volumes: Vec<Volume>,
+    pub payload_caches: BTreeSet<String>,
     pub images: BTreeMap<String, Image>,
 }
 
@@ -47,7 +48,7 @@ pub enum Step {
         item: String,
         report: Report,
     },
-    /// Make the spec's volumes (if missing) and its container, copy in its token, start it. If it fails, the item is reported `crashed` with that many crashes and the error.
+    /// Prepare the images and volumes, report the launch generation, then create and start the runner.
     Start {
         spec: Spec,
         crashes_if_it_fails: i64,
@@ -175,13 +176,6 @@ fn with_volumes(spec: &Spec, have: &[&Volume]) -> Spec {
     s
 }
 
-fn with_image(spec: &Spec, id: String) -> Spec {
-    Spec {
-        image_id: id,
-        ..spec.clone()
-    }
-}
-
 /// What to do for one item of a runs list.
 fn runner(
     item: &Item,
@@ -199,40 +193,87 @@ fn runner(
             report: rep,
         })
     };
-    // A start of a due item: `running` with the next run goes first, so the runner reads its new run; a start that
-    // then fails is reported `crashed`, so it backs off like any crash. While an image is being pulled, wait.
     let start = || -> Vec<Step> {
         let spec = &item.spec;
         let crashes = r.actual.as_ref().map_or(0, |a| a.crashes) + 1;
-        let waiting = |why| report(Report::waiting("image", why)).into_iter().collect();
-        match d.images.get(&spec.image) {
-            Some(Image::Present(image_id)) => vec![
-                Step::Report {
-                    item: id.clone(),
-                    report: Report {
-                        run: Some(spec.generation),
-                        ..Report::running()
-                    },
-                },
-                Step::Start {
-                    spec: with_volumes(&with_image(spec, image_id.clone()), vols),
-                    crashes_if_it_fails: crashes,
-                },
-            ],
-            Some(Image::PullFailed(why)) => {
-                let failed = Report::start_failed(why, crashes);
-                // The cached result of one pull counts once per item. A new pull first reports waiting.
-                if r.actual
-                    .as_ref()
-                    .is_some_and(|a| a.value == "crashed" && a.reason == failed.reason)
-                {
-                    return Vec::new();
-                }
-                report(failed).into_iter().collect()
+        let images =
+            [spec.donor_image.as_str(), spec.image.as_str()].map(|name| d.images.get(name));
+        if let [Some(Image::Present(donor)), Some(Image::Present(station))] = images {
+            if donor.os != "linux" || !matches!(donor.architecture.as_str(), "amd64" | "arm64") {
+                return report(Report::start_failed(
+                    "the payload donor must be Linux amd64 or arm64",
+                    crashes,
+                ))
+                .into_iter()
+                .collect();
             }
-            Some(Image::Missing(why)) => waiting(why.clone()),
-            None => waiting(format!("image {} was not looked up", spec.image)),
+            if donor.shadows_payload {
+                return report(Report::start_failed(
+                    "the payload donor declares a volume inside the reserved payload mount",
+                    crashes,
+                ))
+                .into_iter()
+                .collect();
+            }
+            if station.os != donor.os || station.architecture != donor.architecture {
+                return vec![Step::Report {
+                    item: id.clone(),
+                    report: Report::image_incompatible(
+                        spec.generation,
+                        "The Station image must be Linux and match the payload architecture."
+                            .into(),
+                    ),
+                }];
+            }
+            if station.shadows_payload {
+                return vec![Step::Report {
+                    item: id.clone(),
+                    report: Report::image_incompatible(
+                        spec.generation,
+                        "The Station image declares a volume inside /opt/matara, where Matara mounts the Runner payload.".into(),
+                    ),
+                }];
+            }
+            let mut spec = with_volumes(spec, vols);
+            spec.image_id.clone_from(&station.id);
+            spec.donor_id.clone_from(&donor.id);
+            if station.has_configured_shell {
+                spec.env.retain(|(key, _)| key != "SHELL");
+            }
+            return vec![Step::Start {
+                spec,
+                crashes_if_it_fails: crashes,
+            }];
         }
+
+        // Failed pulls take precedence over a missing image that is still being pulled.
+        if let Some(Image::PullFailed(why)) = images
+            .iter()
+            .flatten()
+            .find(|image| matches!(image, Image::PullFailed(_)))
+        {
+            let failed = Report::start_failed(why, crashes);
+            // The cached result of one pull counts once per item. A new pull first reports waiting.
+            if r.actual
+                .as_ref()
+                .is_some_and(|a| a.value == "crashed" && a.reason == failed.reason)
+            {
+                return Vec::new();
+            }
+            return report(failed).into_iter().collect();
+        }
+
+        let why = images.iter().find_map(|image| match image {
+            Some(Image::Missing(why)) => Some(why),
+            _ => None,
+        });
+        report(Report::waiting(
+            "image",
+            why.cloned()
+                .unwrap_or_else(|| "the launch images were not looked up".into()),
+        ))
+        .into_iter()
+        .collect()
     };
     let mut steps = Vec::new();
     match (wanted, c.map(|c| &c.state)) {
@@ -242,6 +283,10 @@ fn runner(
             steps.extend(c.map(|c| Step::RemoveContainer(c.name.clone())));
             steps.extend(vols.iter().map(|v| Step::RemoveVolume(v.name.clone())));
             steps.extend(report(Report::stopped()));
+        }
+        // Preserve the rejection while held and remove any remnant of the rejected launch.
+        (_, _) if r.wanted.reason.as_deref() == Some("held_image_incompatible") => {
+            steps.extend(c.map(|c| Step::RemoveContainer(c.name.clone())));
         }
         // Exited while Matara holds the item (the runner gave up, or crashed too often): the runner is done, not
         // crashed. Removed; the volumes stay.

@@ -1,5 +1,6 @@
 //! matara-docker: runs a Matara Floor's Stations as Docker containers on one machine.
 
+mod cache;
 mod config;
 mod decide;
 mod docker;

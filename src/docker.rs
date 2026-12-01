@@ -1,29 +1,29 @@
 //! The Docker Engine API on the socket, through bollard.
 
-use std::collections::HashMap;
+mod launch;
+#[cfg(test)]
+pub(crate) use launch::runner_body;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bollard::errors::Error as BollardError;
 use std::sync::{Arc, Mutex};
 
-use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, Mount, MountType,
-    VolumeCreateRequest,
-};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    RemoveVolumeOptionsBuilder, UploadToContainerOptionsBuilder,
+    CreateImageOptionsBuilder, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptionsBuilder,
 };
 use futures_util::StreamExt;
 use tokio::sync::OnceCell;
 
+use crate::cache::{PayloadCache, PayloadVolume};
 use crate::decide::FromDocker;
-use crate::model::{Container, Secret, Spec, State, Volume};
-use crate::ports::{Docker, Pull};
-use crate::spec::{RUNNER_TOKEN_PATH, RUNNER_UID};
+use crate::model::{Container, ImageInfo, Secret, Spec, State, Volume};
+use crate::ports::{Docker, LaunchError, Pull};
+use crate::spec::{HOME, PAYLOAD_ROOT, RUNNER_TOKEN_PATH, RUNNER_UID, WORK};
 
-/// The install a thing belongs to (`MATARA_DOCKER_INSTANCE`). Nothing without this instance's value is ever
-/// listed, changed or removed.
+/// The install a thing belongs to (`MATARA_DOCKER_INSTANCE`).
 pub const INSTANCE: &str = "matara.instance";
 pub const ROLE: &str = "matara.role";
 pub const FLOOR: &str = "matara.floor";
@@ -37,6 +37,8 @@ pub struct DockerClient {
     /// Pulls under way or finished and not yet told, by image name.
     pulls: Arc<Mutex<HashMap<String, Pull>>>,
     compose_project: Option<String>,
+    cache: PayloadCache,
+    probes: Mutex<HashSet<(String, String)>>,
     /// The value of `matara.instance` on everything this instance makes.
     name: String,
 }
@@ -46,6 +48,41 @@ fn status(e: &BollardError) -> Option<u16> {
         BollardError::DockerResponseServerError { status_code, .. } => Some(*status_code),
         _ => None,
     }
+}
+
+fn unused_payload_caches(
+    mut caches: BTreeSet<String>,
+    current: &str,
+    containers: &[ContainerSummary],
+) -> BTreeSet<String> {
+    caches.remove(current);
+    for mount in containers.iter().flat_map(|c| c.mounts.iter().flatten()) {
+        if mount.typ.as_deref() == Some("volume")
+            && let Some(name) = &mount.name
+        {
+            caches.remove(name);
+        }
+    }
+    caches
+}
+
+// Docker merges image VOLUME declarations into the create config, then cleans their
+// destinations. A child mount could replace the Runner inside the read-only parent.
+fn shadows_payload(path: &str) -> bool {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let destination = format!("/{}", parts.join("/"));
+    destination
+        .strip_prefix(PAYLOAD_ROOT)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The labels of a container made from `spec` by the install `instance`.
@@ -112,6 +149,8 @@ impl DockerClient {
             docker: OnceCell::new(),
             pulls: Arc::default(),
             compose_project,
+            cache: PayloadCache::default(),
+            probes: Mutex::default(),
             name: name.into(),
         }
     }
@@ -129,20 +168,29 @@ impl DockerClient {
         )])
     }
 
-    /// Docker extracts the tar as root, with the runner's UID and private modes in the headers.
-    fn archive(token: &Secret) -> Result<Vec<u8>, String> {
+    async fn delete_volume(&self, name: &str) -> Result<(), BollardError> {
+        let opts = RemoveVolumeOptionsBuilder::default().force(false).build();
+        self.client().remove_volume(name, Some(opts)).await
+    }
+
+    /// Docker extracts in the created container's mount namespace. Directory entries merge
+    /// into the existing named mount roots and apply their metadata without replacing contents.
+    /// An omitted /run parent is created only if missing.
+    pub(crate) fn launch_archive(token: &Secret) -> Result<Vec<u8>, String> {
         let mut archive = tar::Builder::new(Vec::new());
         let path = RUNNER_TOKEN_PATH.trim_start_matches('/');
-        let (dir, _) = path.rsplit_once('/').expect("runner token has a directory");
-        let mut folder = tar::Header::new_gnu();
-        folder.set_entry_type(tar::EntryType::Directory);
-        folder.set_mode(0o500);
-        folder.set_uid(RUNNER_UID);
-        folder.set_gid(RUNNER_UID);
-        folder.set_size(0);
-        archive
-            .append_data(&mut folder, dir, std::io::empty())
-            .map_err(|e| e.to_string())?;
+        let (token_dir, _) = path.rsplit_once('/').expect("runner token has a directory");
+        for (dir, mode) in [(WORK, 0o755), (HOME, 0o755), (token_dir, 0o500)] {
+            let mut folder = tar::Header::new_gnu();
+            folder.set_entry_type(tar::EntryType::Directory);
+            folder.set_mode(mode);
+            folder.set_uid(RUNNER_UID);
+            folder.set_gid(RUNNER_UID);
+            folder.set_size(0);
+            archive
+                .append_data(&mut folder, dir.trim_start_matches('/'), std::io::empty())
+                .map_err(|e| e.to_string())?;
+        }
 
         let data = token.expose().as_bytes();
         let mut file = tar::Header::new_gnu();
@@ -177,6 +225,13 @@ impl Docker for DockerClient {
         let mut containers = Vec::new();
         for c in list {
             let labels = c.labels.unwrap_or_default();
+            if labels
+                .get(ROLE)
+                .is_some_and(|role| role == launch::HELPER_ROLE)
+            {
+                self.reap_helper(c.id.as_deref(), &labels).await;
+                continue;
+            }
             let name = c
                 .names
                 .unwrap_or_default()
@@ -215,26 +270,75 @@ impl Docker for DockerClient {
             .list_volumes(Some(opts))
             .await
             .map_err(|e| e.to_string())?;
-        let volumes = vols
-            .volumes
-            .unwrap_or_default()
-            .into_iter()
-            .map(|v| Volume {
-                floor: v.labels.get(FLOOR).cloned().unwrap_or_default(),
-                item: v.labels.get(ITEM).cloned(),
-                name: v.name,
-            })
-            .collect();
+        let mut volumes = Vec::new();
+        let mut payload_caches = BTreeSet::new();
+        for v in vols.volumes.unwrap_or_default() {
+            if v.labels.get(INSTANCE) != Some(&self.name) {
+                continue;
+            }
+            if v.labels
+                .get(ROLE)
+                .is_some_and(|role| role == launch::CACHE_ROLE)
+            {
+                payload_caches.insert(v.name);
+            } else {
+                volumes.push(Volume {
+                    floor: v.labels.get(FLOOR).cloned().unwrap_or_default(),
+                    item: v.labels.get(ITEM).cloned(),
+                    name: v.name,
+                });
+            }
+        }
         Ok(FromDocker {
             containers,
             volumes,
+            payload_caches,
             images: Default::default(),
         })
     }
 
-    async fn image(&self, name: &str) -> Result<Option<String>, String> {
+    async fn collect_payload_caches(&self, caches: BTreeSet<String>, current: &str) {
+        if caches.iter().all(|name| name == current) {
+            return;
+        }
+        // Stopped and unrelated containers can still hold Docker volume references.
+        let opts = ListContainersOptionsBuilder::default().all(true).build();
+        let Ok(containers) = self.client().list_containers(Some(opts)).await else {
+            return;
+        };
+        for name in unused_payload_caches(caches, current, &containers) {
+            // Docker rejects a non-forced removal if a reference appeared since the list.
+            if self.delete_volume(&name).await.is_ok() {
+                tracing::info!(volume = %name, "removed superseded payload cache");
+            }
+        }
+    }
+
+    async fn image(&self, name: &str) -> Result<Option<ImageInfo>, String> {
         match self.client().inspect_image(name).await {
-            Ok(i) => Ok(i.id),
+            Ok(i) => match (i.id, i.os, i.architecture) {
+                (Some(id), Some(os), Some(architecture))
+                    if !id.is_empty() && !os.is_empty() && !architecture.is_empty() =>
+                {
+                    let config = i.config.unwrap_or_default();
+                    Ok(Some(ImageInfo {
+                        id,
+                        os,
+                        architecture,
+                        shadows_payload: config
+                            .volumes
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|path| shadows_payload(path)),
+                        has_configured_shell: config
+                            .env
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|assignment| assignment.starts_with("SHELL=/")),
+                    }))
+                }
+                _ => Err(format!("image {name} has no ID or platform")),
+            },
             Err(e) if status(&e) == Some(404) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -294,76 +398,24 @@ impl Docker for DockerClient {
         Ok(out)
     }
 
-    async fn start(&self, spec: &Spec, token: &Secret) -> Result<(), String> {
-        for (v, _) in &spec.volumes {
-            let labels = volume_labels(&self.name, self.compose_project.as_deref(), spec, v);
-            let req = VolumeCreateRequest {
-                name: Some(v.clone()),
-                labels: Some(labels),
-                ..Default::default()
-            };
-            self.client()
-                .create_volume(req)
-                .await
-                .map_err(|e| format!("volume {v}: {e}"))?;
-        }
-        let host = HostConfig {
-            mounts: Some(
-                spec.volumes
-                    .iter()
-                    .map(|(v, p)| Mount {
-                        source: Some(v.clone()),
-                        target: Some(p.clone()),
-                        typ: Some(MountType::VOLUME),
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            network_mode: Some(spec.network.clone()),
-            cap_drop: Some(vec!["ALL".into()]),
-            security_opt: Some(vec!["no-new-privileges".into()]),
-            memory: Some(spec.memory_bytes),
-            nano_cpus: Some(spec.nano_cpus),
-            ..Default::default()
-        };
-        let body = ContainerCreateBody {
-            // Started from the image id it was checked against, so the container is what its label says.
-            image: Some(if spec.image_id.is_empty() {
-                spec.image.clone()
-            } else {
-                spec.image_id.clone()
-            }),
-            user: spec.user.clone(),
-            env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
-            labels: Some(container_labels(
-                &self.name,
-                self.compose_project.as_deref(),
-                spec,
-            )),
-            host_config: Some(host),
-            ..Default::default()
-        };
-        let opts = CreateContainerOptionsBuilder::default()
-            .name(&spec.name)
-            .build();
-        self.client()
-            .create_container(Some(opts), body)
-            .await
-            .map_err(|e| format!("create {}: {e}", spec.name))?;
-        let tar = DockerClient::archive(token)?;
-        let opts = UploadToContainerOptionsBuilder::default().path("/").build();
-        self.client()
-            .upload_to_container(&spec.name, Some(opts), bollard::body_full(tar.into()))
-            .await
-            .map_err(|e| format!("runner token file for {}: {e}", spec.name))?;
-        self.client()
-            .start_container(&spec.name, None)
-            .await
-            .map_err(|e| format!("start {}: {e}", spec.name))
+    async fn prepare(&self, spec: &Spec) -> Result<PayloadVolume, LaunchError> {
+        self.prepare_launch(spec).await
+    }
+
+    async fn start(
+        &self,
+        spec: &Spec,
+        payload: &PayloadVolume,
+        token: &Secret,
+    ) -> Result<(), LaunchError> {
+        self.start_runner(spec, payload, token).await
     }
 
     async fn remove_container(&self, name: &str) -> Result<(), String> {
-        let opts = RemoveContainerOptionsBuilder::default().force(true).build();
+        let opts = RemoveContainerOptionsBuilder::default()
+            .force(true)
+            .v(true)
+            .build();
         match self.client().remove_container(name, Some(opts)).await {
             Err(e) if status(&e) != Some(404) => Err(e.to_string()),
             _ => Ok(()),
@@ -371,8 +423,7 @@ impl Docker for DockerClient {
     }
 
     async fn remove_volume(&self, name: &str) -> Result<(), String> {
-        let opts = RemoveVolumeOptionsBuilder::default().build();
-        match self.client().remove_volume(name, Some(opts)).await {
+        match self.delete_volume(name).await {
             Err(e) if status(&e) != Some(404) => Err(e.to_string()),
             _ => Ok(()),
         }
@@ -383,14 +434,56 @@ impl Docker for DockerClient {
 mod tests {
     use std::io::Read;
 
+    use bollard::models::MountPoint;
+
     use super::*;
 
     #[test]
-    fn the_runner_token_archive_has_private_modes_and_runner_ownership() {
+    fn only_unused_superseded_payload_caches_are_selected() {
+        let caches = BTreeSet::from(["current", "running", "stopped", "unused"].map(String::from));
+        let container = |state, volume: &str| ContainerSummary {
+            state: Some(state),
+            mounts: Some(vec![MountPoint {
+                typ: Some("volume".into()),
+                name: Some(volume.into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let containers = [
+            container(ContainerSummaryStateEnum::RUNNING, "running"),
+            container(ContainerSummaryStateEnum::EXITED, "stopped"),
+        ];
+
+        assert_eq!(
+            unused_payload_caches(caches, "current", &containers),
+            BTreeSet::from(["unused".into()])
+        );
+    }
+
+    #[test]
+    fn a_child_image_volume_cannot_shadow_the_readonly_payload() {
+        assert!(shadows_payload("/opt/matara/v1"));
+        assert!(shadows_payload("/opt//tmp/../matara/./v1/bin"));
+        assert!(!shadows_payload("/opt/matara"));
+        assert!(!shadows_payload("/opt/matara-other/v1"));
+    }
+
+    #[test]
+    fn the_launch_archive_owns_writable_roots_and_keeps_the_token_private() {
         let token = Secret::new("runner-secret");
-        let tar = DockerClient::archive(&token).unwrap();
+        let tar = DockerClient::launch_archive(&token).unwrap();
         let mut archive = tar::Archive::new(tar.as_slice());
         let mut entries = archive.entries().unwrap();
+        for path in ["work", "home/matarunner"] {
+            let root = entries.next().unwrap().unwrap();
+            assert_eq!(root.path().unwrap().to_str(), Some(path));
+            assert!(root.header().entry_type().is_dir());
+            assert_eq!(root.header().mode().unwrap(), 0o755);
+            assert_eq!(root.header().uid().unwrap(), 1000);
+            assert_eq!(root.header().gid().unwrap(), 1000);
+            assert_eq!(root.size(), 0);
+        }
         let folder = entries.next().unwrap().unwrap();
         assert_eq!(folder.path().unwrap().to_str(), Some("run/matara"));
         assert!(folder.header().entry_type().is_dir());

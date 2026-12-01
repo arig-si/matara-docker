@@ -122,6 +122,14 @@ impl Report {
         }
     }
 
+    pub fn image_incompatible(run: i64, reason: String) -> Self {
+        Self {
+            run: Some(run),
+            reason: Some(reason),
+            ..Self::of("image_incompatible")
+        }
+    }
+
     pub fn start_failed(error: &str, crashes: i64) -> Self {
         let reason = format!("the runner container could not be started: {error}");
         Self::crashed(reason.chars().take(2000).collect(), crashes)
@@ -156,9 +164,18 @@ pub struct Container {
 
 /// Whether an image is in the local Docker daemon.
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImageInfo {
+    pub id: String,
+    pub os: String,
+    pub architecture: String,
+    pub shadows_payload: bool,
+    pub has_configured_shell: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Image {
     /// Present, with its id.
-    Present(String),
+    Present(ImageInfo),
     /// Unavailable, without a failed pull to report.
     Missing(String),
     /// Missing after a pull failed: why.
@@ -186,6 +203,8 @@ pub struct Spec {
     pub image: String,
     /// The id of the local image it is started from; empty until Docker has said.
     pub image_id: String,
+    pub donor_image: String,
+    pub donor_id: String,
     pub user: Option<String>,
     pub env: Vec<(String, String)>,
     /// Named volumes: (volume, path in the container).
@@ -210,6 +229,7 @@ impl Spec {
         put(&self.item);
         put(&self.image);
         put(&self.image_id);
+        put(&self.donor_id);
         put(self.user.as_deref().unwrap_or(""));
         for (k, v) in &self.env {
             put(k);

@@ -8,6 +8,23 @@ pub const RUNNER_UID: u64 = 1000;
 pub const RUNNER_USER: &str = "1000:1000";
 pub const RUNNER_TOKEN_PATH: &str = "/run/matara/token";
 
+pub const PAYLOAD_LAYOUT: &str = "v1";
+pub const PAYLOAD_ROOT: &str = "/opt/matara";
+pub const RUNNER_PATH: &str = "/opt/matara/v1/bin/matarunner";
+pub const WORK: &str = "/work";
+pub const HOME: &str = "/home/matarunner";
+pub const STATION_ENV: &[(&str, &str)] = &[
+    ("HOME", HOME),
+    ("SHELL", "/bin/sh"),
+    ("MATARUNNER_WORKDIR", WORK),
+    ("MATARUNNER_HOME", "/home/matarunner/.matarunner"),
+    (
+        "MATARUNNER_CLAUDE_CODE_COMMAND",
+        "/opt/matara/v1/bin/claude-agent-acp",
+    ),
+    ("MATARUNNER_CODEX_COMMAND", "/opt/matara/v1/bin/codex-acp"),
+];
+
 const PORT: u16 = 8080;
 const RUNNER_MEMORY: i64 = 2 << 30;
 const RUNNER_CPUS: i64 = 1_000_000_000;
@@ -71,10 +88,9 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
         ("MATARA_STATION_ID", &run.supplying_station_id),
         ("MATARA_WORK_ITEM_ID", &run.work_item_id),
         ("MATARUNNER_LISTEN", &listen),
-        ("MATARUNNER_WORKDIR", "/work"),
-        ("MATARUNNER_HOME", "/home/matarunner/.matarunner"),
         ("MATARUNNER_LOG_FORMAT", "json"),
     ]);
+    e.extend(env(STATION_ENV));
     if let Some((url, key)) = &c.model_proxy {
         e.extend(env(&[
             ("MATARUNNER_MODEL_PROXY_URL", url),
@@ -83,8 +99,8 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
     }
     Spec {
         volumes: vec![
-            (format!("{name}-work"), "/work".into()),
-            (format!("{name}-home"), "/home/matarunner".into()),
+            (format!("{name}-work"), WORK.into()),
+            (format!("{name}-home"), HOME.into()),
         ],
         name,
         service: format!("runner-{}", slug(&run.station_name, 32)),
@@ -94,10 +110,13 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
         image: run
             .image
             .as_ref()
-            .filter(|image| !image.trim().is_empty())
+            .map(|image| image.trim())
+            .filter(|image| !image.is_empty())
             .unwrap_or(&c.runner_image)
-            .clone(),
+            .into(),
         image_id: String::new(),
+        donor_image: c.runner_image.clone(),
+        donor_id: String::new(),
         user: Some(RUNNER_USER.into()),
         env: e,
         network: c.network.clone(),

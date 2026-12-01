@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
+use crate::cache;
 use crate::config::Config;
 use crate::decide::{
     FloorView, FromDocker, FromMatara, Item, Plan, Step, decide, due, new_run_wanted,
 };
 use crate::model::{Image, Report, Spec};
-use crate::ports::{Clock, Docker, Matara, Pull};
+use crate::ports::{Clock, Docker, LaunchError, Matara, Pull};
 use crate::spec;
 
 /// A pull that failed is tried again after this long; until then the image stays missing for the same reason.
@@ -56,6 +57,14 @@ impl<M: Matara, D: Docker, C: Clock> Supervisor<M, D, C> {
         for plan in decide(&from_matara, &from_docker, now) {
             self.act(plan).await;
         }
+        if !from_docker.payload_caches.is_empty()
+            && let Ok(Some(donor)) = self.docker.image(&self.config.runner_image).await
+        {
+            let current = cache::volume_name(&self.config.instance, &donor.id);
+            self.docker
+                .collect_payload_caches(from_docker.payload_caches, &current)
+                .await;
+        }
     }
 
     async fn gather_matara(&self) -> FromMatara {
@@ -63,7 +72,7 @@ impl<M: Matara, D: Docker, C: Clock> Supervisor<M, D, C> {
         let floors = match self.matara.floors(token).await {
             Ok(floors) => floors,
             Err(error) => {
-                tracing::warn!(%error, "cannot list the Floors; nothing is done this pass");
+                tracing::warn!(%error, "cannot list the Floors; skipping runner reconciliation");
                 return FromMatara::default();
             }
         };
@@ -138,16 +147,7 @@ impl<M: Matara, D: Docker, C: Clock> Supervisor<M, D, C> {
                 Step::Start {
                     spec,
                     crashes_if_it_fails,
-                } => {
-                    let done = self.start(spec).await;
-                    if let Err(error) = &done {
-                        let rep = Report::start_failed(error, *crashes_if_it_fails);
-                        if let Err(report_error) = self.report(&spec.item, &rep).await {
-                            tracing::warn!(about = %plan.about, error = %report_error, "cannot report the failed start");
-                        }
-                    }
-                    done
-                }
+                } => self.launch(spec, *crashes_if_it_fails).await,
                 Step::RemoveContainer(name) => {
                     match self.docker.logs(name).await {
                         Ok(tail) => {
@@ -171,13 +171,58 @@ impl<M: Matara, D: Docker, C: Clock> Supervisor<M, D, C> {
         }
     }
 
-    async fn start(&self, spec: &Spec) -> Result<(), String> {
+    async fn launch(&self, spec: &Spec, crashes: i64) -> Result<(), String> {
+        let payload = match self.docker.prepare(spec).await {
+            Ok(payload) => payload,
+            Err(error) => return self.report_launch_error(spec, crashes, error).await,
+        };
+        self.report(
+            &spec.item,
+            &Report {
+                run: Some(spec.generation),
+                ..Report::running()
+            },
+        )
+        .await?;
+
         let token = self
             .matara
             .runner_token(&self.config.runtime_token, &spec.item, spec.generation)
             .await
-            .map_err(|e| format!("cannot mint a runner token: {e}"))?;
-        self.docker.start(spec, &token).await
+            .map_err(|e| LaunchError::Infrastructure(format!("cannot mint a runner token: {e}")));
+        let result = match token {
+            Ok(token) => self.docker.start(spec, &payload, &token).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => self.report_launch_error(spec, crashes, error).await,
+        }
+    }
+
+    async fn report_launch_error(
+        &self,
+        spec: &Spec,
+        crashes: i64,
+        error: LaunchError,
+    ) -> Result<(), String> {
+        match error {
+            LaunchError::Incompatible(reason) => {
+                self.report(
+                    &spec.item,
+                    &Report::image_incompatible(spec.generation, reason.into()),
+                )
+                .await
+            }
+            LaunchError::Infrastructure(error) => {
+                let report = Report {
+                    run: Some(spec.generation),
+                    ..Report::start_failed(&error, crashes)
+                };
+                self.report(&spec.item, &report).await?;
+                Err(error)
+            }
+        }
     }
 
     async fn report(&self, item: &str, report: &Report) -> Result<(), String> {
@@ -199,6 +244,7 @@ fn needed_images(m: &FromMatara, d: &FromDocker, now: OffsetDateTime) -> BTreeSe
                 .any(|c| c.item.as_deref() == Some(i.run.work_item_id.as_str()));
             if (!has_container || new_run_wanted(&i.run)) && due(&i.run, now) {
                 out.insert(i.spec.image.clone());
+                out.insert(i.spec.donor_image.clone());
             }
         }
     }
