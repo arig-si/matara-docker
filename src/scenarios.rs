@@ -5,10 +5,15 @@ use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+mod payload;
+
+use crate::cache::{PayloadCache, PayloadVolume};
 use crate::config::Config;
 use crate::decide::FromDocker;
-use crate::model::{Actual, Container, Floor, Report, Run, Secret, Spec, State, Volume, Wanted};
-use crate::ports::{Clock, Docker, Error, Matara, Pull};
+use crate::model::{
+    Actual, Container, Floor, ImageInfo, Report, Run, Secret, Spec, State, Volume, Wanted,
+};
+use crate::ports::{Clock, Docker, Error, LaunchError, Matara, Pull};
 use crate::supervisor::Supervisor;
 
 const RUNTIME_TOKEN: &str = "runtime-secret";
@@ -181,7 +186,10 @@ impl Matara for FakeMatara {
         if changed {
             a.since = now;
         }
-        if a.crashes >= i.crash_base + 3 && i.wanted != "stopped" {
+        if a.value == "image_incompatible" {
+            i.wanted = "idle".into();
+            i.reason = Some("held_image_incompatible".into());
+        } else if a.crashes >= i.crash_base + 3 && i.wanted != "stopped" {
             i.wanted = "idle".into();
             i.reason = Some("held_crashes".into());
         }
@@ -209,11 +217,17 @@ struct D {
     /// Every start fails with this.
     start_fails: Option<String>,
     removes: Vec<String>,
+    payload: Option<Arc<payload::FakeCache>>,
+    launch_bodies: BTreeMap<String, bollard::models::ContainerCreateBody>,
+    roots: BTreeMap<String, payload::VolumeRoot>,
+    architectures: BTreeMap<String, String>,
+    images_with_payload_volumes: BTreeSet<String>,
+    prepares: usize,
 }
 
 /// One install's view of the shared Docker: `.2` is its instance.
 #[derive(Clone)]
-struct FakeDocker(Arc<Mutex<D>>, Arc<Mutex<M>>, String);
+struct FakeDocker(Arc<Mutex<D>>, Arc<Mutex<M>>, String, Arc<PayloadCache>);
 
 impl FakeDocker {
     fn read(&self) -> Result<FromDocker, String> {
@@ -244,6 +258,7 @@ impl FakeDocker {
                     item: item.clone(),
                 })
                 .collect(),
+            payload_caches: BTreeSet::new(),
             images: BTreeMap::new(),
         })
     }
@@ -260,8 +275,20 @@ impl Docker for FakeDocker {
         fire_race(&self.1, &self.0);
         seen
     }
-    async fn image(&self, name: &str) -> Result<Option<String>, String> {
-        Ok(self.0.lock().unwrap().images.get(name).cloned())
+    async fn collect_payload_caches(&self, _: BTreeSet<String>, _: &str) {}
+    async fn image(&self, name: &str) -> Result<Option<ImageInfo>, String> {
+        let d = self.0.lock().unwrap();
+        Ok(d.images.get(name).map(|id| ImageInfo {
+            id: id.clone(),
+            os: "linux".into(),
+            shadows_payload: d.images_with_payload_volumes.contains(name),
+            has_configured_shell: false,
+            architecture: d
+                .architectures
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| "amd64".into()),
+        }))
     }
     fn pull(&self, name: &str) {
         let mut d = self.0.lock().unwrap();
@@ -285,14 +312,45 @@ impl Docker for FakeDocker {
         self.0.lock().unwrap().kept_logs.push(name.into());
         Ok(format!("the last lines of {name}"))
     }
-    async fn start(&self, spec: &Spec, token: &Secret) -> Result<(), String> {
+    async fn prepare(&self, spec: &Spec) -> Result<PayloadVolume, LaunchError> {
+        let fixture = {
+            let mut d = self.0.lock().unwrap();
+            d.prepares += 1;
+            d.payload.clone()
+        };
+        let payload = match fixture {
+            Some(fixture) => {
+                self.3
+                    .prepare(fixture.as_ref(), &self.2, &spec.donor_id)
+                    .await?
+            }
+            None => PayloadVolume {
+                name: format!("cache-{}", spec.donor_id),
+                stamp: spec.donor_id.clone(),
+            },
+        };
+        let mut d = self.0.lock().unwrap();
+        for (v, _) in &spec.volumes {
+            d.volumes
+                .entry(v.clone())
+                .or_insert_with(|| (self.2.clone(), spec.floor.clone(), Some(spec.item.clone())));
+            d.roots.entry(v.clone()).or_default();
+        }
+        Ok(payload)
+    }
+    async fn start(
+        &self,
+        spec: &Spec,
+        payload: &PayloadVolume,
+        token: &Secret,
+    ) -> Result<(), LaunchError> {
         let mut d = self.0.lock().unwrap();
         let mut m = self.1.lock().unwrap();
         if let Some(e) = &d.start_fails {
-            return Err(e.clone());
+            return Err(e.clone().into());
         }
         if d.containers.contains_key(&spec.name) {
-            return Err("name in use".into());
+            return Err(LaunchError::Infrastructure("name in use".into()));
         }
         if d.images.get(&spec.image) != Some(&spec.image_id) {
             m.violations.push(format!(
@@ -333,12 +391,25 @@ impl Docker for FakeDocker {
             m.violations
                 .push(format!("{id} has incorrect runner credentials"));
         }
-        for (v, _) in &spec.volumes {
-            d.volumes.insert(
-                v.clone(),
-                (self.2.clone(), spec.floor.clone(), Some(spec.item.clone())),
-            );
+        assert!(spec.volumes.iter().all(|(v, _)| d.volumes.contains_key(v)));
+        let archive = crate::docker::DockerClient::launch_archive(token)?;
+        for entry in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("/{}", entry.path().unwrap().display());
+            if let Some((name, _)) = spec.volumes.iter().find(|(_, target)| *target == path) {
+                let header = entry.header();
+                assert!(header.entry_type().is_dir());
+                let root = d.roots.get_mut(name).unwrap();
+                root.uid = header.uid().unwrap();
+                root.gid = header.gid().unwrap();
+                root.mode = header.mode().unwrap();
+            }
         }
+
+        d.launch_bodies.insert(
+            spec.item.clone(),
+            crate::docker::runner_body(spec, payload, Default::default()),
+        );
         d.containers.insert(
             spec.name.clone(),
             (self.2.clone(), spec.clone(), State::Running),
@@ -376,6 +447,7 @@ impl Docker for FakeDocker {
             return Err("volume is in use".into());
         }
         d.volumes.remove(name);
+        d.roots.remove(name);
         Ok(())
     }
 }
@@ -445,7 +517,7 @@ impl World {
         Supervisor::new(
             config("md"),
             FakeMatara(m.clone(), clock.clone(), d.clone()),
-            FakeDocker(d.clone(), m.clone(), "md".into()),
+            FakeDocker(d.clone(), m.clone(), "md".into(), Arc::default()),
             clock.clone(),
         )
     }
@@ -1159,7 +1231,7 @@ async fn another_install_s_containers_and_volumes_are_left_alone() {
     let mut other = Supervisor::new(
         config("other"),
         FakeMatara(other_m.clone(), w.clock.clone(), w.d.clone()),
-        FakeDocker(w.d.clone(), other_m.clone(), "other".into()),
+        FakeDocker(w.d.clone(), other_m.clone(), "other".into(), Arc::default()),
         w.clock.clone(),
     );
     for _ in 0..3 {
