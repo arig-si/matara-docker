@@ -4,6 +4,8 @@ All notable changes to matara-docker are listed here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Changed
 
 - **Upgrade matara-docker and the matarunner image together.** Runners are now launched with `MATARA_…` variables. If old and new are mixed, Station containers exit at start. (#4)
