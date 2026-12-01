@@ -73,11 +73,13 @@ Stopping matara-docker leaves its runners running.
 | `MATARA_DOCKER_LOG` | Log filter, default `info` |
 | `DOCKER_HOST` | Local Docker socket URL, default `unix:///var/run/docker.sock` |
 
-On each launch attempt, matara-docker reports the launch generation as running, mints a token for that
-item, and copies it into the new container at `/run/matara/token` before start. The file is owned by
-UID 1000 with mode 0400. The runner receives its path
-in `MATARUNNER_RUNNER_TOKEN_FILE`, along with `MATARUNNER_MATARA_URL`, `MATARUNNER_RUN`,
-`MATARUNNER_STATION_ID` and `MATARUNNER_WORK_ITEM_ID`.
+On each launch attempt, matara-docker reports the launch generation as running, sends that same
+positive integer as the JSON `run` field when minting the runner token, and copies the token into
+the new container at `/run/matara/token` before start. The file is owned by
+UID 1000 with mode 0400. The private `MATARUNNER_RUNNER_TOKEN_FILE` setting gives the runner the
+file path. The runner receives Matara's base URL, the launch generation, the supplying Station ID,
+and the Work Item ID through `MATARA_URL`, `MATARA_RUN`, `MATARA_STATION_ID`, and
+`MATARA_WORK_ITEM_ID`, respectively.
 
 ## Docker resources
 

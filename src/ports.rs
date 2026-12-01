@@ -28,7 +28,7 @@ impl std::fmt::Display for Error {
 pub trait Matara {
     async fn floors(&self, token: &Secret) -> Result<Vec<Floor>, Error>;
     async fn runs(&self, token: &Secret, floor: &str) -> Result<Vec<Run>, Error>;
-    async fn runner_token(&self, token: &Secret, item: &str) -> Result<Secret, Error>;
+    async fn runner_token(&self, token: &Secret, item: &str, run: i64) -> Result<Secret, Error>;
     async fn report(&self, token: &Secret, item: &str, report: &Report) -> Result<(), Error>;
 }
 

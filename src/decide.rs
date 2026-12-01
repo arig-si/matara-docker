@@ -210,7 +210,7 @@ fn runner(
                 Step::Report {
                     item: id.clone(),
                     report: Report {
-                        run: Some(r.next_run()),
+                        run: Some(spec.generation),
                         ..Report::running()
                     },
                 },

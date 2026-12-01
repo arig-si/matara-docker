@@ -174,7 +174,7 @@ impl<M: Matara, D: Docker, C: Clock> Supervisor<M, D, C> {
     async fn start(&self, spec: &Spec) -> Result<(), String> {
         let token = self
             .matara
-            .runner_token(&self.config.runtime_token, &spec.item)
+            .runner_token(&self.config.runtime_token, &spec.item, spec.generation)
             .await
             .map_err(|e| format!("cannot mint a runner token: {e}"))?;
         self.docker.start(spec, &token).await

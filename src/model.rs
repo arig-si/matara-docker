@@ -182,6 +182,7 @@ pub struct Spec {
     pub service: String,
     pub floor: String,
     pub item: String,
+    pub generation: i64,
     pub image: String,
     /// The id of the local image it is started from; empty until Docker has said.
     pub image_id: String,

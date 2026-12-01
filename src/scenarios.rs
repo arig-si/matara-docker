@@ -48,7 +48,7 @@ struct M {
     violations: Vec<String>,
     floor_reads: usize,
     runs_reads: usize,
-    minted: BTreeMap<String, String>,
+    minted: BTreeMap<String, (String, i64)>,
     /// Floors whose runs list fails.
     runs_fail: BTreeSet<String>,
     /// Station names by item; `Build` when not set.
@@ -125,14 +125,14 @@ impl Matara for FakeMatara {
         fire_race(&self.0, &self.2);
         runs
     }
-    async fn runner_token(&self, t: &Secret, item: &str) -> Result<Secret, Error> {
+    async fn runner_token(&self, t: &Secret, item: &str, run: i64) -> Result<Secret, Error> {
         let mut m = self.0.lock().unwrap();
         m.authorize(t)?;
         if !m.items.contains_key(item) {
             return Err(Error::NotFound);
         }
         let secret = format!("runner-secret-{}", m.minted.len());
-        m.minted.insert(secret.clone(), item.into());
+        m.minted.insert(secret.clone(), (item.into(), run));
         Ok(Secret::new(secret))
     }
 
@@ -311,18 +311,20 @@ impl Docker for FakeDocker {
         let run = item
             .actual
             .as_ref()
-            .filter(|actual| actual.value == "running")
-            .map(|actual| actual.run.to_string());
+            .filter(|actual| actual.value == "running" && actual.run > 0)
+            .map(|actual| actual.run);
         if item.wanted != "running" || item.reason.is_some() {
             m.violations
                 .push(format!("{id} started while not wanted running"));
         }
-        if env("MATARUNNER_RUN") != run.as_deref() || run.is_none() {
+        if !run.is_some_and(|run| env("MATARA_RUN") == Some(run.to_string().as_str())) {
             m.violations.push(format!(
                 "{id} started without its running generation reported"
             ));
         }
-        if m.minted.get(token.expose()) != Some(id)
+        if m.minted
+            .get(token.expose())
+            .is_none_or(|(item, generation)| item != id || Some(*generation) != run)
             || spec
                 .env
                 .iter()
@@ -672,7 +674,7 @@ async fn a_normal_run() {
     assert!(
         spec.env
             .iter()
-            .any(|(k, v)| k == "MATARUNNER_MATARA_URL" && v == "https://matara.example.com")
+            .any(|(k, v)| k == "MATARA_URL" && v == "https://matara.example.com")
     );
     let mounts: Vec<&str> = spec.volumes.iter().map(|(_, p)| p.as_str()).collect();
     assert_eq!(mounts, ["/work", "/home/matarunner"]);
