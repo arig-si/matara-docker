@@ -4,6 +4,10 @@ All notable changes to matara-docker are listed here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- Publish an image for every commit on main (#8)
+
 ## [0.3.0] - 2026-12-01
 
 ### Changed
