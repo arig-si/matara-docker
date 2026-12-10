@@ -193,7 +193,7 @@ pub struct Volume {
 /// Everything a container is started with. Its `hash` goes on the container as a label.
 #[derive(Debug, Clone)]
 pub struct Spec {
-    /// For people only (identity is in the labels).
+    /// For users only (identity is in the labels).
     pub name: String,
     /// The compose service it is listed under, when a compose project is configured.
     pub service: String,

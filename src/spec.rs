@@ -29,7 +29,7 @@ const PORT: u16 = 8080;
 const RUNNER_MEMORY: i64 = 2 << 30;
 const RUNNER_CPUS: i64 = 1_000_000_000;
 
-/// Lowercase letters, digits and single '-', at most `max` long: a name Docker accepts, read by people.
+/// Lowercase letters, digits and single '-', at most `max` long: a name Docker accepts, read by users.
 pub fn slug(s: &str, max: usize) -> String {
     let mut out = String::new();
     for ch in s.to_lowercase().chars() {

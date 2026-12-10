@@ -8,6 +8,10 @@ All notable changes to matara-docker are listed here. The format follows [Keep a
 
 - Publish an image for every commit on main (#8)
 
+### Changed
+
+- Say user instead of person in CONTRIBUTING and code comments, following Matara's rename (#9)
+
 ## [0.3.0] - 2026-12-01
 
 ### Changed
