@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use crate::cache;
 use crate::config::Config;
 use crate::decide::{
-    FloorView, FromDocker, FromMatara, Item, Plan, Step, decide, due, new_run_wanted,
+    FloorView, FromDocker, FromMatara, Item, Plan, Step, decide, due, new_run_desired,
 };
 use crate::model::{Image, Report, Spec};
 use crate::ports::{Clock, Docker, LaunchError, Matara, Pull};
@@ -242,7 +242,7 @@ fn needed_images(m: &FromMatara, d: &FromDocker, now: OffsetDateTime) -> BTreeSe
                 .containers
                 .iter()
                 .any(|c| c.item.as_deref() == Some(i.run.work_item_id.as_str()));
-            if (!has_container || new_run_wanted(&i.run)) && due(&i.run, now) {
+            if (!has_container || new_run_desired(&i.run)) && due(&i.run, now) {
                 out.insert(i.spec.image.clone());
                 out.insert(i.spec.donor_image.clone());
             }

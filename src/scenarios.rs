@@ -11,7 +11,7 @@ use crate::cache::{PayloadCache, PayloadVolume};
 use crate::config::Config;
 use crate::decide::FromDocker;
 use crate::model::{
-    Actual, Container, Floor, ImageInfo, Report, Run, Secret, Spec, State, Volume, Wanted,
+    Container, DesiredState, Floor, ImageInfo, Report, Run, RunState, Secret, Spec, State, Volume,
 };
 use crate::ports::{Clock, Docker, Error, LaunchError, Matara, Pull};
 use crate::supervisor::Supervisor;
@@ -35,11 +35,11 @@ impl Clock for FakeClock {
 struct It {
     floor: String,
     revision: String,
-    wanted: String,
+    desired_state: String,
     reason: Option<String>,
     /// `wanted.run`: the lowest run Matara wants.
     run: i64,
-    actual: Option<Actual>,
+    state: Option<RunState>,
     /// `crashes` when the last hold was lifted: a hold comes 3 crashes after it.
     crash_base: i64,
 }
@@ -92,7 +92,8 @@ impl FakeMatara {
             .iter()
             .filter(|(_, i)| i.floor == floor)
             .filter(|(_, i)| {
-                !(i.wanted == "stopped" && i.actual.as_ref().is_none_or(|a| a.value == "stopped"))
+                !(i.desired_state == "stopped"
+                    && i.state.as_ref().is_none_or(|a| a.value == "stopped"))
             })
             .map(|(id, i)| Run {
                 work_item_id: id.clone(),
@@ -103,12 +104,12 @@ impl FakeMatara {
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "Build".into()),
-                wanted: Wanted {
-                    value: i.wanted.clone(),
+                desired_state: DesiredState {
+                    value: i.desired_state.clone(),
                     reason: i.reason.clone(),
                     run: i.run,
                 },
-                actual: i.actual.clone(),
+                state: i.state.clone(),
             })
             .collect())
     }
@@ -145,7 +146,7 @@ impl Matara for FakeMatara {
         let now = self.now();
         let mut m = self.0.lock().unwrap();
         m.authorize(t)?;
-        let prior = m.items.get(item).ok_or(Error::NotFound)?.actual.as_ref();
+        let prior = m.items.get(item).ok_or(Error::NotFound)?.state.as_ref();
         if prior
             .zip(r.run)
             .is_some_and(|(actual, run)| run < actual.run)
@@ -154,8 +155,8 @@ impl Matara for FakeMatara {
         }
         m.reports.push((item.into(), r.clone()));
         let i = m.items.get_mut(item).unwrap();
-        let old = i.actual.clone();
-        let mut a = old.clone().unwrap_or(Actual {
+        let old = i.state.clone();
+        let mut a = old.clone().unwrap_or(RunState {
             value: String::new(),
             waiting_for: None,
             reason: None,
@@ -187,13 +188,13 @@ impl Matara for FakeMatara {
             a.since = now;
         }
         if a.value == "image_incompatible" {
-            i.wanted = "idle".into();
+            i.desired_state = "idle".into();
             i.reason = Some("held_image_incompatible".into());
-        } else if a.crashes >= i.crash_base + 3 && i.wanted != "stopped" {
-            i.wanted = "idle".into();
+        } else if a.crashes >= i.crash_base + 3 && i.desired_state != "stopped" {
+            i.desired_state = "idle".into();
             i.reason = Some("held_crashes".into());
         }
-        i.actual = Some(a);
+        i.state = Some(a);
         Ok(())
     }
 }
@@ -367,11 +368,11 @@ impl Docker for FakeDocker {
                 .map(|(_, v)| v.as_str())
         };
         let run = item
-            .actual
+            .state
             .as_ref()
             .filter(|actual| actual.value == "running" && actual.run > 0)
             .map(|actual| actual.run);
-        if item.wanted != "running" || item.reason.is_some() {
+        if item.desired_state != "running" || item.reason.is_some() {
             m.violations
                 .push(format!("{id} started while not wanted running"));
         }
@@ -457,7 +458,7 @@ fn fire_race(m: &Arc<Mutex<M>>, d: &Arc<Mutex<D>>) {
     let Some(id) = m.lock().unwrap().race.take() else {
         return;
     };
-    m.lock().unwrap().items.get_mut(&id).unwrap().wanted = "stopped".into();
+    m.lock().unwrap().items.get_mut(&id).unwrap().desired_state = "stopped".into();
     if let Some((_, _, st)) = d
         .lock()
         .unwrap()
@@ -565,10 +566,10 @@ impl World {
             It {
                 floor: floor.into(),
                 revision: revision.into(),
-                wanted: wanted.into(),
+                desired_state: wanted.into(),
                 reason: None,
                 run: 0,
-                actual: None,
+                state: None,
                 crash_base: 0,
             },
         );
@@ -577,7 +578,7 @@ impl World {
     fn want(&self, id: &str, wanted: &str) {
         let mut m = self.m.lock().unwrap();
         let i = m.items.get_mut(id).unwrap();
-        i.wanted = wanted.into();
+        i.desired_state = wanted.into();
         i.reason = None;
     }
 
@@ -585,15 +586,15 @@ impl World {
     fn retry(&self, id: &str) {
         let mut m = self.m.lock().unwrap();
         let i = m.items.get_mut(id).unwrap();
-        i.wanted = "running".into();
+        i.desired_state = "running".into();
         i.reason = None;
-        i.crash_base = i.actual.as_ref().map_or(0, |a| a.crashes);
+        i.crash_base = i.state.as_ref().map_or(0, |a| a.crashes);
     }
 
     fn hold(&self, id: &str, reason: &str) {
         let mut m = self.m.lock().unwrap();
         let i = m.items.get_mut(id).unwrap();
-        i.wanted = "idle".into();
+        i.desired_state = "idle".into();
         i.reason = Some(reason.into());
     }
 
@@ -619,7 +620,7 @@ impl World {
     fn ask_new_run(&self, id: &str) {
         let mut m = self.m.lock().unwrap();
         let i = m.items.get_mut(id).unwrap();
-        i.run = i.actual.as_ref().map_or(0, |a| a.run) + 1;
+        i.run = i.state.as_ref().map_or(0, |a| a.run) + 1;
     }
 
     fn removes(&self, name: &str) -> usize {
@@ -675,16 +676,16 @@ impl World {
             .count()
     }
 
-    fn actual(&self, id: &str) -> Option<Actual> {
-        self.m.lock().unwrap().items[id].actual.clone()
+    fn state(&self, id: &str) -> Option<RunState> {
+        self.m.lock().unwrap().items[id].state.clone()
     }
 
     fn value(&self, id: &str) -> String {
-        self.actual(id).map_or_else(|| "none".into(), |a| a.value)
+        self.state(id).map_or_else(|| "none".into(), |a| a.value)
     }
 
     fn crashes(&self, id: &str) -> i64 {
-        self.actual(id).map_or(0, |a| a.crashes)
+        self.state(id).map_or(0, |a| a.crashes)
     }
 
     fn reports(&self, id: &str) -> Vec<Report> {
@@ -701,7 +702,8 @@ impl World {
         m.items
             .iter()
             .filter(|(_, i)| {
-                !(i.wanted == "stopped" && i.actual.as_ref().is_none_or(|a| a.value == "stopped"))
+                !(i.desired_state == "stopped"
+                    && i.state.as_ref().is_none_or(|a| a.value == "stopped"))
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -739,7 +741,7 @@ async fn a_normal_run() {
     w.pass().await;
     assert!(w.running("a"));
     assert_eq!(w.volumes("a"), 2);
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!((a.value.as_str(), a.run), ("running", 1));
     let spec = w.runner_spec("a");
     assert_eq!(spec.image_id, "sha256:runner1");
@@ -819,7 +821,7 @@ async fn a_crash_loop_backs_off_the_same_across_restarts() {
     );
     assert_eq!(w.volumes("a"), 2, "the volumes stay for the next start");
     assert_eq!(
-        w.actual("a").unwrap().reason.as_deref(),
+        w.state("a").unwrap().reason.as_deref(),
         Some("the runner container exited with code 1")
     );
     w.restart();
@@ -829,7 +831,7 @@ async fn a_crash_loop_backs_off_the_same_across_restarts() {
     w.jump(5);
     w.pass().await;
     assert!(w.running("a"), "started after 10 s");
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
 
     w.exit("a", 137);
     w.pass().await;
@@ -896,7 +898,7 @@ async fn three_crashes_hold_the_item_until_a_retry() {
     w.retry("a");
     w.pass().await;
     assert!(w.running("a"), "started on the retry");
-    assert_eq!(w.actual("a").unwrap().run, 4);
+    assert_eq!(w.state("a").unwrap().run, 4);
 }
 
 /// The runner gave up: Matara holds the item. Its runner is left running; once it exits it is removed, not
@@ -1015,7 +1017,7 @@ async fn a_missing_image_waits_and_a_failed_pull_is_a_start_failure() {
         .insert("r1".into(), "my-runner:dev".into());
     w.add("a", "running");
     w.pass().await;
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!(
         (
             a.value.as_str(),
@@ -1030,7 +1032,7 @@ async fn a_missing_image_waits_and_a_failed_pull_is_a_start_failure() {
     );
     w.jump(5);
     w.pass().await;
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!(
         (a.value.as_str(), a.waiting_for, a.crashes),
         ("crashed", None, 1)
@@ -1056,7 +1058,7 @@ async fn a_missing_image_waits_and_a_failed_pull_is_a_start_failure() {
     );
     w.run_for(10).await;
     assert_eq!(w.d.lock().unwrap().pulls.len(), 2);
-    assert_eq!(w.actual("a").unwrap().value, "waiting");
+    assert_eq!(w.state("a").unwrap().value, "waiting");
     w.run_for(5).await;
     assert_eq!(w.crashes("a"), 2);
     w.d.lock()
@@ -1081,7 +1083,7 @@ async fn a_missing_image_that_a_pull_brings_is_used() {
     }
     w.add("a", "running");
     w.pass().await;
-    assert_eq!(w.actual("a").unwrap().waiting_for.as_deref(), Some("image"));
+    assert_eq!(w.state("a").unwrap().waiting_for.as_deref(), Some("image"));
     w.pass().await;
     assert!(w.running("a"), "started once the pull brought it");
     assert_eq!(w.runner_spec("a").image_id, "sha256:pulled");
@@ -1117,17 +1119,17 @@ async fn a_failed_start_is_a_crash_that_backs_off() {
     w.pass().await;
     w.add("a", "running");
     w.pass().await;
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!((a.value.as_str(), a.crashes, a.run), ("crashed", 1, 1));
     assert!(a.reason.unwrap().contains("no space left on device"));
     w.run_for(5).await;
     assert_eq!(
-        w.actual("a").unwrap().run,
+        w.state("a").unwrap().run,
         1,
         "no new try within the backoff"
     );
     w.run_for(5).await;
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!((a.value.as_str(), a.crashes, a.run), ("crashed", 2, 2));
     w.d.lock().unwrap().start_fails = None;
     w.run_for(20).await;
@@ -1220,10 +1222,10 @@ async fn another_install_s_containers_and_volumes_are_left_alone() {
             It {
                 floor: "f9".into(),
                 revision: "r9".into(),
-                wanted: "running".into(),
+                desired_state: "running".into(),
                 reason: None,
                 run: 0,
-                actual: None,
+                state: None,
                 crash_base: 0,
             },
         );
@@ -1374,7 +1376,7 @@ async fn a_new_run_matara_asks_for_replaces_the_runner_on_its_volumes() {
     assert_eq!(w.d.lock().unwrap().kept_logs, ["md-run-build-a"]);
     assert_eq!(w.runner_spec("a").volumes, volumes, "the work stays");
     assert_eq!(w.volumes("a"), 2);
-    let a = w.actual("a").unwrap();
+    let a = w.state("a").unwrap();
     assert_eq!((a.value.as_str(), a.run, a.crashes), ("running", 2, 0));
     assert_eq!(
         w.reports("a").last().unwrap().run,
@@ -1410,7 +1412,7 @@ async fn a_new_run_asked_for_while_held_removes_the_runner_and_starts_nothing() 
     w.retry("a");
     w.pass().await;
     assert!(w.running("a"));
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
 }
 
 /// matara-docker does not judge a runner on its own: a container that is up is left alone however long it runs,
@@ -1450,7 +1452,7 @@ async fn a_paused_runner_is_left_alone_until_matara_asks_for_a_new_run() {
     w.pass().await;
     assert!(w.running("a"));
     assert_eq!(w.starts("md-run-build-a"), 2);
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
     assert!(w.no_crash_reported("a"));
 }
 
@@ -1468,19 +1470,19 @@ async fn a_new_run_is_honoured_once_across_restarts() {
     w.restart();
     w.pass().await;
     assert!(w.running("a"));
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
     for _ in 0..3 {
         w.restart();
         w.run_for(MIN).await;
     }
     assert_eq!(w.starts("md-run-build-a"), 2);
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
     // Asked again later: honoured again, once, across a restart right after.
     w.ask_new_run("a");
     w.pass().await;
     w.restart();
     w.run_for(MIN).await;
     assert_eq!(w.starts("md-run-build-a"), 3);
-    assert_eq!(w.actual("a").unwrap().run, 3);
+    assert_eq!(w.state("a").unwrap().run, 3);
     assert!(w.no_crash_reported("a"));
 }

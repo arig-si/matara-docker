@@ -128,7 +128,7 @@ pub fn runner(c: &Config, floor: &str, run: &Run) -> Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Secret, Wanted};
+    use crate::model::{DesiredState, Secret};
 
     pub fn config() -> Config {
         Config {
@@ -176,12 +176,12 @@ mod tests {
             work_item_id: "018cc251-f400-7000-8000-00003a878dec".into(),
             supplying_station_id: "station-id".into(),
             station_name: station.into(),
-            wanted: Wanted {
+            desired_state: DesiredState {
                 value: "running".into(),
                 reason: None,
                 run: 0,
             },
-            actual: None,
+            state: None,
             image: None,
         }
     }
@@ -261,7 +261,7 @@ mod tests {
         let mut c = config();
         c.model_proxy = Some(("https://proxy.example.com".into(), Secret::new("proxy-key")));
         let mut run = run_of("Build");
-        run.wanted.run = 5;
+        run.desired_state.run = 5;
         let s = runner(&c, "f1", &run);
         let env: std::collections::BTreeMap<_, _> = s
             .env
