@@ -111,7 +111,7 @@ impl Matara for Http {
     }
 
     async fn report(&self, token: &Secret, item: &str, report: &Report) -> Result<(), Error> {
-        let path = format!("/items/{item}/actual");
+        let path = format!("/items/{item}/run/state");
         let request = self.request(Method::PUT, token, &path).json(report);
         Self::send(request, &path).await.map(drop)
     }

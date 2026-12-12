@@ -36,25 +36,25 @@ pub struct Run {
     pub work_item_id: String,
     pub supplying_station_id: String,
     pub station_name: String,
-    pub wanted: Wanted,
-    pub actual: Option<Actual>,
+    pub desired_state: DesiredState,
+    pub state: Option<RunState>,
     pub image: Option<String>,
 }
 
 impl Run {
     pub fn last_run(&self) -> i64 {
-        self.actual.as_ref().map_or(0, |actual| actual.run)
+        self.state.as_ref().map_or(0, |actual| actual.run)
     }
 
     /// The launch generation is one past the last, and at least the lowest run Matara wants.
     pub fn next_run(&self) -> i64 {
-        (self.last_run() + 1).max(self.wanted.run)
+        (self.last_run() + 1).max(self.desired_state.run)
     }
 }
 
 /// What Matara wants of the item's runner: `running`, `idle` or `stopped`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Wanted {
+pub struct DesiredState {
     pub value: String,
     /// With `idle`: why. `held_gave_up`, `held_crashes` and `held_not_responding` are Matara's holds.
     pub reason: Option<String>,
@@ -66,7 +66,7 @@ pub struct Wanted {
 
 /// What the infrastructure last reported, as Matara has it.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Actual {
+pub struct RunState {
     pub value: String,
     pub waiting_for: Option<String>,
     pub reason: Option<String>,
@@ -106,7 +106,7 @@ impl Report {
     pub fn stopped() -> Self {
         Report::of("stopped")
     }
-    /// Wanted running and cannot start yet, for `what`.
+    /// DesiredState running and cannot start yet, for `what`.
     pub fn waiting(what: &str, reason: String) -> Self {
         Report {
             waiting_for: Some(what.into()),
