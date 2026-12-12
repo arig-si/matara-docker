@@ -157,10 +157,10 @@ containers orphans because the services are absent from the Compose file. Stop m
 
 ## Reconciliation
 
-Every pass reads Docker first, then paginates the Floors and each Floor's runs under `/rest/v1`, using a
-runtime bearer token. It reconciles the containers and volumes, reports changes, and sends a Floor heartbeat
-with `{"runners":[]}`. When the Docker snapshot fails, the pass still reads Floors and runs and logs the
-results. All writes and Docker actions wait for a successful snapshot.
+Every pass reads Docker first, then paginates the Floors and each Floor's runs under `/runtime/v1`, using a
+runtime bearer token. It reconciles the containers and volumes and reports changes. When the Docker
+snapshot fails, the pass still reads Floors and runs and logs the results. All writes and Docker actions
+wait for a successful snapshot.
 
 - Resolves the release donor and the Station image to local immutable image IDs. An item waits while a
   missing image is pulled in the background. A failed pull is reported as a start failure. Pulls can be retried

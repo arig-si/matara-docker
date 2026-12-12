@@ -37,7 +37,7 @@ impl Http {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Http {
-            base: format!("{base}/rest/v1"),
+            base: format!("{base}/runtime/v1"),
             http,
         })
     }
@@ -134,7 +134,7 @@ mod tests {
             while !request.ends_with("\r\n\r\n") {
                 assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
             }
-            assert!(request.starts_with("POST /rest/v1/items/item-1/runner-token HTTP/1.1\r\n"));
+            assert!(request.starts_with("POST /runtime/v1/items/item-1/runner-token HTTP/1.1\r\n"));
             let headers = request.to_ascii_lowercase();
             assert!(
                 headers
