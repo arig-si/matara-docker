@@ -385,7 +385,7 @@ async fn a_platform_rejection_holds_once_without_preparing_or_minting() {
     w.retry("a");
     w.pass().await;
     assert!(w.running("a"));
-    assert_eq!(w.actual("a").unwrap().run, 2);
+    assert_eq!(w.state("a").unwrap().run, 2);
 }
 
 #[tokio::test]

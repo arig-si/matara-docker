@@ -11,7 +11,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::model::{Actual, Container, Image, Report, Run, Spec, State, Volume};
+use crate::model::{Container, Image, Report, Run, RunState, Spec, State, Volume};
 
 /// What Matara says this pass. `floors: None`: the Floors list could not be read, so nothing is touched.
 #[derive(Debug, Clone, Default)]
@@ -74,14 +74,14 @@ pub fn crash_backoff(n: u32) -> Duration {
 /// A runner reported running this long with crashes still counted starts a new row: `crashes` goes back to 0.
 pub const CRASH_FORGOTTEN: Duration = Duration::from_secs(600);
 
-fn since(a: &Actual) -> Option<OffsetDateTime> {
+fn since(a: &RunState) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(&a.since, &Rfc3339).ok()
 }
 
 /// Matara holds the item (`held_gave_up`, `held_crashes`, `held_not_responding`): nothing starts it until an act in
 /// Matara lifts the hold.
 pub fn held(r: &Run) -> bool {
-    r.wanted
+    r.desired_state
         .reason
         .as_deref()
         .is_some_and(|w| w.starts_with("held_"))
@@ -90,28 +90,28 @@ pub fn held(r: &Run) -> bool {
 /// Reported `crashed`, and `crash_backoff(crashes)` has not passed since. From Matara alone, so it holds across a
 /// restart of matara-docker.
 pub fn in_backoff(r: &Run, now: OffsetDateTime) -> bool {
-    let Some(a) = r.actual.as_ref().filter(|a| a.value == "crashed") else {
+    let Some(a) = r.state.as_ref().filter(|a| a.value == "crashed") else {
         return false;
     };
     let n = u32::try_from(a.crashes.max(0)).unwrap_or(u32::MAX);
     since(a).is_some_and(|s| now < s + crash_backoff(n))
 }
 
-/// Wanted running, not held, not backing off after a crash.
+/// DesiredState running, not held, not backing off after a crash.
 pub fn due(r: &Run, now: OffsetDateTime) -> bool {
-    r.wanted.value == "running" && !held(r) && !in_backoff(r, now)
+    r.desired_state.value == "running" && !held(r) && !in_backoff(r, now)
 }
 
 /// Matara asks for a new run: the runner it has is below the lowest run it wants (it found the runner not
 /// responding). The runner's container is replaced.
-pub fn new_run_wanted(r: &Run) -> bool {
-    r.last_run() < r.wanted.run
+pub fn new_run_desired(r: &Run) -> bool {
+    r.last_run() < r.desired_state.run
 }
 
 /// `crashed` with one more crash in a row. `None` when Matara has `crashed` already: that crash was reported and
 /// the container not yet removed (a restart between the two), so it is not counted twice.
 pub fn crash_report(r: &Run, why: String) -> Option<Report> {
-    match &r.actual {
+    match &r.state {
         Some(a) if a.value == "crashed" => None,
         a => Some(Report::crashed(
             why,
@@ -124,7 +124,7 @@ pub fn crash_report(r: &Run, why: String) -> Option<Report> {
 /// `CRASH_FORGOTTEN` with crashes still counted.
 pub fn quiet(r: &Run, now: OffsetDateTime) -> Report {
     let mut rep = Report::running();
-    if let Some(a) = &r.actual
+    if let Some(a) = &r.state
         && a.value == "running"
         && a.crashes > 0
         && since(a).is_some_and(|s| now - s >= CRASH_FORGOTTEN)
@@ -134,7 +134,7 @@ pub fn quiet(r: &Run, now: OffsetDateTime) -> Report {
     rep
 }
 
-fn says_same(c: &Actual, n: &Report) -> bool {
+fn says_same(c: &RunState, n: &Report) -> bool {
     c.value == n.value
         && c.waiting_for == n.waiting_for
         && c.reason == n.reason
@@ -144,7 +144,7 @@ fn says_same(c: &Actual, n: &Report) -> bool {
 
 /// Whether `new` tells Matara something its `actual` does not say yet. Before any report, `stopped` says nothing
 /// (nothing ran), except that an item wanted stopped is reported stopped once, so it leaves the runs list.
-pub fn is_news(wanted: &str, current: Option<&Actual>, new: &Report) -> bool {
+pub fn is_news(wanted: &str, current: Option<&RunState>, new: &Report) -> bool {
     match current {
         None => new.value != "stopped" || wanted == "stopped",
         Some(c) => !says_same(c, new),
@@ -186,16 +186,16 @@ fn runner(
 ) -> Vec<Step> {
     let r = &item.run;
     let id = &r.work_item_id;
-    let wanted = r.wanted.value.as_str();
+    let wanted = r.desired_state.value.as_str();
     let report = |rep: Report| {
-        is_news(wanted, r.actual.as_ref(), &rep).then(|| Step::Report {
+        is_news(wanted, r.state.as_ref(), &rep).then(|| Step::Report {
             item: id.clone(),
             report: rep,
         })
     };
     let start = || -> Vec<Step> {
         let spec = &item.spec;
-        let crashes = r.actual.as_ref().map_or(0, |a| a.crashes) + 1;
+        let crashes = r.state.as_ref().map_or(0, |a| a.crashes) + 1;
         let images =
             [spec.donor_image.as_str(), spec.image.as_str()].map(|name| d.images.get(name));
         if let [Some(Image::Present(donor)), Some(Image::Present(station))] = images {
@@ -254,7 +254,7 @@ fn runner(
         {
             let failed = Report::start_failed(why, crashes);
             // The cached result of one pull counts once per item. A new pull first reports waiting.
-            if r.actual
+            if r.state
                 .as_ref()
                 .is_some_and(|a| a.value == "crashed" && a.reason == failed.reason)
             {
@@ -285,7 +285,7 @@ fn runner(
             steps.extend(report(Report::stopped()));
         }
         // Preserve the rejection while held and remove any remnant of the rejected launch.
-        (_, _) if r.wanted.reason.as_deref() == Some("held_image_incompatible") => {
+        (_, _) if r.desired_state.reason.as_deref() == Some("held_image_incompatible") => {
             steps.extend(c.map(|c| Step::RemoveContainer(c.name.clone())));
         }
         // Exited while Matara holds the item (the runner gave up, or crashed too often): the runner is done, not
@@ -307,7 +307,7 @@ fn runner(
         // Matara asks for a new run (it found this runner not responding): the container is replaced. Not a
         // crash, nothing is reported for the removal; the volumes stay. Started again at once when due; else a
         // later pass reports `stopped`.
-        (_, Some(State::Running | State::Paused | State::Other(_))) if new_run_wanted(r) => {
+        (_, Some(State::Running | State::Paused | State::Other(_))) if new_run_desired(r) => {
             steps.push(Step::RemoveContainer(c.unwrap().name.clone()));
             if due(r, now) {
                 steps.extend(start());
@@ -390,7 +390,7 @@ pub fn decide(m: &FromMatara, d: &FromDocker, now: OffsetDateTime) -> Vec<Plan> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Wanted;
+    use crate::model::DesiredState;
 
     fn run(wanted: &str, actual: Option<(&str, i64, &str)>) -> Run {
         Run {
@@ -398,12 +398,12 @@ mod tests {
             image: None,
             supplying_station_id: "s".into(),
             station_name: "Build".into(),
-            wanted: Wanted {
+            desired_state: DesiredState {
                 value: wanted.into(),
                 reason: None,
                 run: 0,
             },
-            actual: actual.map(|(v, crashes, since)| Actual {
+            state: actual.map(|(v, crashes, since)| RunState {
                 value: v.into(),
                 waiting_for: None,
                 reason: None,
@@ -458,8 +458,8 @@ mod tests {
     #[test]
     fn only_news_is_reported() {
         let r = run("running", Some(("running", 0, "2026-01-01T00:00:00Z")));
-        assert!(!is_news("running", r.actual.as_ref(), &Report::running()));
-        assert!(is_news("running", r.actual.as_ref(), &Report::stopped()));
+        assert!(!is_news("running", r.state.as_ref(), &Report::running()));
+        assert!(is_news("running", r.state.as_ref(), &Report::stopped()));
         assert!(!is_news("running", None, &Report::stopped()));
         assert!(is_news("stopped", None, &Report::stopped()));
     }
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn a_held_item_is_not_due() {
         let mut r = run("idle", None);
-        r.wanted.reason = Some("held_crashes".into());
+        r.desired_state.reason = Some("held_crashes".into());
         assert!(held(&r));
         assert!(!due(&r, at("2026-01-01T00:00:00Z")));
     }
@@ -475,17 +475,17 @@ mod tests {
     #[test]
     fn the_next_run_is_one_past_the_last_and_at_least_what_matara_wants() {
         let mut r = run("running", None);
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (1, false));
-        r.wanted.run = 1;
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (1, true));
+        assert_eq!((r.next_run(), new_run_desired(&r)), (1, false));
+        r.desired_state.run = 1;
+        assert_eq!((r.next_run(), new_run_desired(&r)), (1, true));
         // `run()` reports run 1.
         let mut r = run("running", Some(("running", 0, "2026-01-01T00:00:00Z")));
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (2, false));
-        r.wanted.run = 1;
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (2, false));
-        r.wanted.run = 2;
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (2, true));
-        r.wanted.run = 5;
-        assert_eq!((r.next_run(), new_run_wanted(&r)), (5, true));
+        assert_eq!((r.next_run(), new_run_desired(&r)), (2, false));
+        r.desired_state.run = 1;
+        assert_eq!((r.next_run(), new_run_desired(&r)), (2, false));
+        r.desired_state.run = 2;
+        assert_eq!((r.next_run(), new_run_desired(&r)), (2, true));
+        r.desired_state.run = 5;
+        assert_eq!((r.next_run(), new_run_desired(&r)), (5, true));
     }
 }

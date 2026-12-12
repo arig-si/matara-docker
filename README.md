@@ -165,10 +165,10 @@ results. All writes and Docker actions wait for a successful snapshot.
 - Resolves the release donor and the Station image to local immutable image IDs. An item waits while a
   missing image is pulled in the background. A failed pull is reported as a start failure. Pulls can be retried
   after one minute, subject to the item's crash backoff.
-- Starts items wanted running when due, and leaves idle runners up. A launch uses
-  `max(actual.run + 1, wanted.run)` for both the running report and the runner's generation.
-  Missing Actual counts as run 0, so the first launch uses run 1 when Wanted starts at run 0.
-- Replaces an up or paused runner when Matara raises `wanted.run` above `actual.run`. It keeps the logs and
+- Starts items whose desired state is running when due, and leaves idle runners up. A launch uses
+  `max(state.run + 1, desired_state.run)` for both the running report and the runner's generation.
+  A missing state counts as run 0, so the first launch uses run 1 when the desired state starts at run 0.
+- Replaces an up or paused runner when Matara raises `desired_state.run` above `state.run`. It keeps the logs and
   volumes and starts the replacement if the item is due.
 - Checks the Station platform and runs a networkless, credentialless image probe. A definitive compatibility
   failure reports `image_incompatible` with a reason, and Matara holds the Work Item. A retry checks the image
@@ -176,7 +176,7 @@ results. All writes and Docker actions wait for a successful snapshot.
 - Reports infrastructure launch failures and unexpected container exits as crashes, keeps the logs of an exited container, and
   removes it. Restart backoff starts at 10 seconds and doubles up to five minutes. Ten quiet minutes clear the
   crash count. Held items stay down until a retry, and an exit while held does not count as a crash.
-- Removes the runner and its volumes when the item is wanted stopped, then reports stopped. It also removes
+- Removes the runner and its volumes when the item's desired state is stopped, then reports stopped. It also removes
   resources for items or Floors that Matara no longer lists. If a Floor's run list cannot be read, its runners
   stay as they are.
 
