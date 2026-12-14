@@ -582,12 +582,13 @@ impl World {
         i.reason = None;
     }
 
-    /// The customer asks for a retry: the hold is lifted.
+    /// The customer asks for a retry: the hold is lifted and Matara asks for a new run.
     fn retry(&self, id: &str) {
         let mut m = self.m.lock().unwrap();
         let i = m.items.get_mut(id).unwrap();
         i.desired_state = "running".into();
         i.reason = None;
+        i.run = i.state.as_ref().map_or(0, |a| a.run) + 1;
         i.crash_base = i.state.as_ref().map_or(0, |a| a.crashes);
     }
 
@@ -938,6 +939,25 @@ async fn a_runner_that_exits_while_its_item_is_held_is_not_a_crash() {
     assert_eq!(w.crashes("a"), 0);
     assert!(w.no_crash_reported("a"));
     assert_eq!(w.volumes("a"), 2, "the work stays for a retry");
+}
+
+#[tokio::test]
+async fn a_retry_before_the_exit_is_seen_is_not_a_crash() {
+    let mut w = World::new();
+    w.add("a", "running");
+    w.pass().await;
+    w.hold("a", "held_gave_up");
+    w.exit("a", 1);
+    w.retry("a");
+    w.pass().await;
+    assert!(w.removed("a"));
+    assert_eq!(w.reports("a").len(), 1, "nothing reported for the removal");
+    w.pass().await;
+    assert!(w.running("a"));
+    assert_eq!(w.starts("md-run-build-a"), 2);
+    let a = w.state("a").unwrap();
+    assert_eq!((a.run, a.crashes), (2, 0));
+    assert!(w.no_crash_reported("a"));
 }
 
 // ---- Strays and outages
