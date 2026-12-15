@@ -288,9 +288,9 @@ fn runner(
         (_, _) if r.desired_state.reason.as_deref() == Some("held_image_incompatible") => {
             steps.extend(c.map(|c| Step::RemoveContainer(c.name.clone())));
         }
-        // Exited while Matara holds the item (the runner gave up, or crashed too often): the runner is done, not
-        // crashed. Removed; the volumes stay.
-        (_, Some(State::Exited { .. })) if held(r) => {
+        // Exited while Matara holds the item (the runner gave up, or crashed too often) or wants a newer run: the
+        // runner is done, not crashed. Removed; the volumes stay.
+        (_, Some(State::Exited { .. })) if held(r) || new_run_desired(r) => {
             steps.push(Step::RemoveContainer(c.unwrap().name.clone()));
         }
         // Exited while not wanted stopped: a crash. Reported, then removed; the volumes stay for the next start.
@@ -390,7 +390,8 @@ pub fn decide(m: &FromMatara, d: &FromDocker, now: OffsetDateTime) -> Vec<Plan> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DesiredState;
+    use crate::config::Config;
+    use crate::model::{DesiredState, Secret};
 
     fn run(wanted: &str, actual: Option<(&str, i64, &str)>) -> Run {
         Run {
@@ -470,6 +471,59 @@ mod tests {
         r.desired_state.reason = Some("held_crashes".into());
         assert!(held(&r));
         assert!(!due(&r, at("2026-01-01T00:00:00Z")));
+    }
+
+    fn after_exit(reason: Option<&str>, wanted_run: i64) -> Vec<Step> {
+        let mut r = run("running", Some(("running", 0, "2026-01-01T00:00:00Z")));
+        r.desired_state.reason = reason.map(Into::into);
+        r.desired_state.run = wanted_run;
+        let config = Config {
+            matara_url: "https://matara.example.com".into(),
+            runtime_token: Secret::new("t"),
+            instance: "md".into(),
+            compose_project: None,
+            network: "matara".into(),
+            runner_image: "matarunner".into(),
+            poll: Duration::from_secs(5),
+            model_proxy: None,
+        };
+        let item = Item {
+            spec: crate::spec::runner(&config, "f", &r),
+            run: r,
+        };
+        let container = Container {
+            name: "c".into(),
+            is_runner: true,
+            floor: "f".into(),
+            item: Some("a".into()),
+            state: State::Exited {
+                code: 1,
+                oom: false,
+            },
+        };
+        let now = at("2026-01-01T00:01:00Z");
+        runner(&item, Some(&container), &[], &FromDocker::default(), now)
+    }
+
+    #[test]
+    fn a_runner_that_exited_while_held_is_only_removed() {
+        let steps = after_exit(Some("held_gave_up"), 1);
+        assert!(matches!(steps.as_slice(), [Step::RemoveContainer(_)]));
+    }
+
+    #[test]
+    fn a_runner_that_exited_before_a_newer_run_is_only_removed() {
+        let steps = after_exit(None, 2);
+        assert!(matches!(steps.as_slice(), [Step::RemoveContainer(_)]));
+    }
+
+    #[test]
+    fn a_runner_of_the_wanted_run_that_exited_is_a_crash() {
+        let steps = after_exit(None, 1);
+        assert!(matches!(
+            steps.as_slice(),
+            [Step::Report { report, .. }, Step::RemoveContainer(_)] if report.value == "crashed"
+        ));
     }
 
     #[test]

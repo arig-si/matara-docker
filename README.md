@@ -175,7 +175,8 @@ wait for a successful snapshot.
   again. Item volumes stay available while held.
 - Reports infrastructure launch failures and unexpected container exits as crashes, keeps the logs of an exited container, and
   removes it. Restart backoff starts at 10 seconds and doubles up to five minutes. Ten quiet minutes clear the
-  crash count. Held items stay down until a retry, and an exit while held does not count as a crash.
+  crash count. Held items stay down until a retry. An exit while held, or after Matara has raised
+  `desired_state.run` above `state.run`, does not count as a crash.
 - Removes the runner and its volumes when the item's desired state is stopped, then reports stopped. It also removes
   resources for items or Floors that Matara no longer lists. If a Floor's run list cannot be read, its runners
   stay as they are.

@@ -14,6 +14,10 @@ All notable changes to matara-docker are listed here. The format follows [Keep a
 - Read the Run's state and desired state, and report to PUT /items/{id}/run/state (#11)
 - Say user instead of person in CONTRIBUTING and code comments, following Matara's rename (#9)
 
+### Fixed
+
+- A retry made before matara-docker sees that the runner container has exited is no longer counted as a crash, so the new run starts without a crash backoff.
+
 ## [0.3.0] - 2026-12-01
 
 ### Changed
