@@ -29,9 +29,9 @@ pub struct Floor {
     pub id: String,
 }
 
-/// One line of `GET /floors/{id}/runs`: a Work Item that should have a runner, or whose runner is not yet
-/// reported stopped.
-#[derive(Debug, Clone, Deserialize)]
+/// A Work Item that should have a runner, or whose runner is not yet reported stopped: a line of
+/// `GET /floors/{id}/runs` with its Station's name and its Revision's image read alongside.
+#[derive(Debug, Clone)]
 pub struct Run {
     pub work_item_id: String,
     pub supplying_station_id: String,
